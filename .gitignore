@@ -1,0 +1,4 @@
+sdlc/
+__pycache__/
+*.pyc
+plan.md

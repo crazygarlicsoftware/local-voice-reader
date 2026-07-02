@@ -1,0 +1,304 @@
+"""TTS engine: wraps mlx-audio Qwen3-TTS with a voice-profile library.
+
+Voice profiles live on disk as one directory per voice:
+    <voices_dir>/<voice_id>/ref.wav   - reference audio, 24 kHz mono WAV
+    <voices_dir>/<voice_id>/meta.json - {"id", "name", "ref_text", "created"}
+
+MLX generation is not thread-safe; all synthesis is serialized by a lock.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+MODEL_CHOICES = {
+    "0.6B": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit",
+    "1.7B": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+}
+DEFAULT_MODEL = MODEL_CHOICES["0.6B"]
+
+# TODO: support loading GGUF-format models as an alternative to MLX weights.
+
+# mlx-audio's Qwen3 wrapper expects ISO-ish lang codes; "auto" lets the model decide.
+SUPPORTED_LANGS = {"auto", "en", "zh", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"}
+
+
+def is_local_model_path(model_repo: str) -> bool:
+    """Mirrors mlx_audio's own local-path-vs-hub-repo heuristic (mlx_audio.utils
+    ._is_local_path), so this agrees with what load_model() will actually do
+    with the string — a repo id like "org/name" never matches this."""
+    return model_repo.startswith((".", "/", "~")) or (
+        len(model_repo) > 1 and model_repo[1] == ":"
+    )
+
+
+def _repo_cache_dir(model_repo: str) -> Path:
+    from huggingface_hub import constants
+
+    return Path(constants.HF_HUB_CACHE) / f"models--{model_repo.replace('/', '--')}"
+
+
+def is_downloaded(model_repo: str) -> bool:
+    """Check without any network access — safe to call on every /health poll.
+
+    A local path (already-downloaded model pointed to directly, e.g. on
+    external storage) is "downloaded" iff that directory exists. Otherwise
+    this is an HF repo id, checked against the local hub cache.
+    """
+    if is_local_model_path(model_repo):
+        return Path(model_repo).expanduser().is_dir()
+
+    from huggingface_hub import snapshot_download
+
+    try:
+        snapshot_download(model_repo, local_files_only=True)
+        return True
+    except Exception:
+        return False
+
+
+def downloaded_bytes(model_repo: str) -> int:
+    """Best-effort bytes already on disk for this repo, including a partial download in progress."""
+    root = _repo_cache_dir(model_repo)
+    if not root.exists():
+        return 0
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+@dataclass
+class VoiceProfile:
+    id: str
+    name: str
+    ref_text: str
+    created: float
+    ref_wav: Path
+
+    def to_public(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "ref_text": self.ref_text,
+            "created": self.created,
+        }
+
+
+class TTSEngine:
+    def __init__(self, voices_dir: Path, model_repo: str = DEFAULT_MODEL):
+        self.voices_dir = voices_dir
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        self.model_repo = model_repo
+        self._model = None
+        self._lock = threading.Lock()
+        self._synthesis_count = 0
+        # Set by load()/switch_model() on failure so /health can show a real reason
+        # instead of leaving the UI on an unexplained "loading model…" forever —
+        # the initial load() call is fire-and-forget from main.py's lifespan, so its
+        # exception is otherwise silently dropped.
+        self.model_error: str | None = None
+        self._download_lock = threading.Lock()
+        # Set while a download is in flight so /health can report progress.
+        self.download_state: dict | None = None
+
+    # -- model ---------------------------------------------------------------
+
+    def load(self) -> None:
+        """Load the MLX model (idempotent). Takes a few seconds."""
+        with self._lock:
+            if self._model is not None:
+                return
+            try:
+                self._load_locked()
+                self.model_error = None
+            except Exception as e:
+                self.model_error = str(e)
+                raise
+
+    def switch_model(self, model_repo: str) -> None:
+        """Swap to a different model repo, blocking until the new one is ready.
+
+        Shares the synthesis lock so an in-flight /speak call finishes first
+        and no request can run against a half-swapped model. Loads the new
+        model before discarding the old one, so a failed switch (e.g. model
+        not downloaded, offline) leaves the previous working model in place
+        instead of killing the engine.
+        """
+        from mlx_audio.tts.utils import load_model
+
+        with self._lock:
+            if model_repo == self.model_repo and self._model is not None:
+                return
+            new_model = load_model(model_repo)
+            self._model = new_model
+            self.model_repo = model_repo
+            self.model_error = None
+
+    def download_model(self, model_repo: str) -> None:
+        """Fetch a model's weights into the local HF cache, then make it active.
+
+        huggingface_hub reads HF_HUB_OFFLINE into a module constant once, at
+        import time (main.py sets it before any HF import specifically so
+        load() can't hang trying to phone home on flaky wifi). Downloading on
+        demand needs to bypass that for the scope of this call.
+        """
+        from huggingface_hub import HfApi, constants, snapshot_download
+
+        with self._download_lock:
+            prev_offline = constants.HF_HUB_OFFLINE
+            constants.HF_HUB_OFFLINE = False
+            try:
+                total = sum(
+                    (s.size or 0)
+                    for s in HfApi().model_info(model_repo, files_metadata=True).siblings
+                )
+                self.download_state = {"repo": model_repo, "total_bytes": total}
+                snapshot_download(model_repo)
+            finally:
+                constants.HF_HUB_OFFLINE = prev_offline
+                self.download_state = None
+        self.switch_model(model_repo)
+
+    def download_progress(self) -> dict | None:
+        state = self.download_state
+        if state is None:
+            return None
+        return {
+            "repo": state["repo"],
+            "downloaded_bytes": downloaded_bytes(state["repo"]),
+            "total_bytes": state["total_bytes"],
+        }
+
+    def _load_locked(self) -> None:
+        from mlx_audio.tts.utils import load_model
+
+        self._model = load_model(self.model_repo)
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def warm_up(self) -> None:
+        """Run one tiny generation so first user request isn't slow."""
+        voices = self.list_voices()
+        if voices:
+            self.synthesize("Ready.", voices[0].id, "en")
+
+    # -- voice library -------------------------------------------------------
+
+    def list_voices(self) -> list[VoiceProfile]:
+        profiles = []
+        for meta_path in sorted(self.voices_dir.glob("*/meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text())
+                profiles.append(
+                    VoiceProfile(
+                        id=meta["id"],
+                        name=meta["name"],
+                        ref_text=meta["ref_text"],
+                        created=meta["created"],
+                        ref_wav=meta_path.parent / "ref.wav",
+                    )
+                )
+            except (json.JSONDecodeError, KeyError):
+                continue
+        return profiles
+
+    def get_voice(self, voice_id: str) -> VoiceProfile | None:
+        for p in self.list_voices():
+            if p.id == voice_id:
+                return p
+        return None
+
+    def create_voice(self, name: str, ref_text: str, audio_path: Path) -> VoiceProfile:
+        """Register a new voice from any audio file (wav/mp3/m4a/...).
+
+        Normalizes to 24 kHz mono 16-bit WAV via afconvert (built into macOS).
+        """
+        voice_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "voice"
+        if self.get_voice(voice_id):
+            voice_id = f"{voice_id}-{uuid.uuid4().hex[:6]}"
+
+        vdir = self.voices_dir / voice_id
+        vdir.mkdir(parents=True)
+        ref_wav = vdir / "ref.wav"
+        subprocess.run(
+            ["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1",
+             str(audio_path), str(ref_wav)],
+            check=True,
+            capture_output=True,
+        )
+        meta = {
+            "id": voice_id,
+            "name": name,
+            "ref_text": ref_text,
+            "created": time.time(),
+        }
+        (vdir / "meta.json").write_text(json.dumps(meta, indent=2))
+        return VoiceProfile(ref_wav=ref_wav, **meta)
+
+    def delete_voice(self, voice_id: str) -> bool:
+        vdir = self.voices_dir / voice_id
+        if not (vdir / "meta.json").exists():
+            return False
+        for f in vdir.iterdir():
+            f.unlink()
+        vdir.rmdir()
+        return True
+
+    # -- synthesis -----------------------------------------------------------
+
+    def synthesize(
+        self, text: str, voice_id: str, language: str = "auto"
+    ) -> tuple[np.ndarray, int]:
+        """Generate speech for one text chunk. Returns (float32 audio, sample_rate)."""
+        if self._model is None:
+            raise RuntimeError("model not loaded")
+        voice = self.get_voice(voice_id)
+        if voice is None:
+            raise KeyError(f"unknown voice: {voice_id}")
+        if language not in SUPPORTED_LANGS:
+            language = "auto"
+
+        with self._lock:
+            segments = list(
+                self._model.generate(
+                    text=text,
+                    lang_code=language,
+                    ref_audio=str(voice.ref_wav),
+                    ref_text=voice.ref_text,
+                )
+            )
+        if not segments:
+            raise RuntimeError("model produced no audio")
+        sr = segments[0].sample_rate
+        
+        # Copy all numpy arrays to CPU memory while still holding the lock.
+        # This is critical — without it, intermediate MLX tensors pile up in GPU/executor
+        # memory because MPS doesn't release them immediately after generation completes.
+        cpu_audio = [np.asarray(s.audio) for s in segments]
+        del segments  # free MLX tensor references while lock still held
+        
+        audio = np.concatenate(cpu_audio)
+        
+        import mlx.core as mx
+        import gc
+        import time
+        
+        # Clear MPS memory pool between synthesis calls. MLX keeps freed blocks in its internal 
+        # memory pool and doesn't release them back to macOS until forced, which causes progressive 
+        # slowdown after ~4 sequential synthesis calls as intermediate tensors pile up before any 
+        # can be fully reclaimed by the OS.
+        time.sleep(0.1)  # allow MPS scheduler to flush pending operations
+        
+        gc.collect()
+        mx.clear_cache()
+        
+        return audio.astype(np.float32), sr
