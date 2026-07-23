@@ -14,6 +14,7 @@ today — Windows and Linux are untested and not currently supported.
 
 ```bash
 cd app
+npm install
 npm run dev
 ```
 
