@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import type {
+  NarrationEnqueueResult,
+  NarrationExportRequest,
+  NarrationJob
+} from '../shared/narrationExport'
 
 const api = {
   sidecarStatus: (): Promise<{ healthy: boolean; url: string }> =>
@@ -10,7 +15,18 @@ const api = {
     ipcRenderer.invoke('file:read', path),
   pickAudio: (): Promise<{ path: string; dataBase64: string } | null> =>
     ipcRenderer.invoke('audio:pick'),
-  pickModelFolder: (): Promise<string | null> => ipcRenderer.invoke('model:pickFolder')
+  pickModelFolder: (): Promise<string | null> => ipcRenderer.invoke('model:pickFolder'),
+  enqueueNarration: (request: NarrationExportRequest): Promise<NarrationEnqueueResult> =>
+    ipcRenderer.invoke('narration:enqueue', request),
+  listNarrationJobs: (): Promise<NarrationJob[]> => ipcRenderer.invoke('narration:list'),
+  cancelNarrationJob: (id: number): Promise<void> => ipcRenderer.invoke('narration:cancel', id),
+  dismissNarrationJob: (id: number): Promise<void> => ipcRenderer.invoke('narration:dismiss', id),
+  onNarrationJobs: (callback: (jobs: NarrationJob[]) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, jobs: NarrationJob[]): void =>
+      callback(jobs)
+    ipcRenderer.on('narration:jobs', listener)
+    return () => ipcRenderer.removeListener('narration:jobs', listener)
+  }
 }
 
 export type ReaderApi = typeof api

@@ -41,6 +41,9 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
   const audioRef = useRef<HTMLAudioElement>(new Audio())
   const cacheRef = useRef<Map<number, string>>(new Map())
   const inflightRef = useRef<Set<number>>(new Set())
+  // Bumped on every reset; audio from an older document, voice, or language is discarded.
+  const generationRef = useRef(0)
+  const abortRef = useRef(new AbortController())
   // Mirrors of reactive values for use inside async callbacks.
   const liveRef = useRef({ chunks, voiceId, language, index: 0, playing: false })
   liveRef.current.chunks = chunks
@@ -56,36 +59,57 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
     })
   }, [])
 
-  // Reset everything when the document or voice changes.
-  useEffect(() => {
+  // Stop playback and drop all audio, including requests still in flight.
+  const discardAudio = useCallback(() => {
     const audio = audioRef.current
     audio.pause()
     audio.src = ''
+    liveRef.current.playing = false
+    generationRef.current++
+    abortRef.current.abort()
+    abortRef.current = new AbortController()
     for (const url of cacheRef.current.values()) URL.revokeObjectURL(url)
     cacheRef.current.clear()
-    inflightRef.current.clear()
+    inflightRef.current = new Set()
+  }, [])
+
+  // Reset everything when the document or voice changes.
+  useEffect(() => {
+    discardAudio()
     patch({ index: 0, playing: false, buffering: false, chunkProgress: 0, error: null })
-  }, [chunks, voiceId, patch])
+  }, [chunks, voiceId, discardAudio, patch])
+
+  // A new language keeps the reading position but needs fresh audio.
+  useEffect(() => {
+    discardAudio()
+    patch({ playing: false, buffering: false, chunkProgress: 0 })
+  }, [language, discardAudio, patch])
 
   const ensureChunk = useCallback(async (i: number): Promise<string | null> => {
     const { chunks, voiceId, language } = liveRef.current
     if (i < 0 || i >= chunks.length || !voiceId) return null
     const cached = cacheRef.current.get(i)
     if (cached) return cached
-    if (inflightRef.current.has(i)) {
+    const generation = generationRef.current
+    const inflight = inflightRef.current
+    if (inflight.has(i)) {
       // Wait for the inflight request to land.
-      while (inflightRef.current.has(i)) {
+      while (inflight.has(i)) {
         await new Promise((r) => setTimeout(r, 150))
       }
-      return cacheRef.current.get(i) ?? null
+      return generation === generationRef.current ? (cacheRef.current.get(i) ?? null) : null
     }
-    inflightRef.current.add(i)
+    inflight.add(i)
     try {
-      const url = await speak(chunks[i], voiceId, language)
+      const url = await speak(chunks[i], voiceId, language, abortRef.current.signal)
+      if (generation !== generationRef.current) {
+        URL.revokeObjectURL(url)
+        return null
+      }
       cacheRef.current.set(i, url)
       return url
     } finally {
-      inflightRef.current.delete(i)
+      inflight.delete(i)
     }
   }, [])
 
@@ -94,6 +118,7 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
     if (!liveRef.current.playing) return
     ;(async () => {
       for (let i = from; i < liveRef.current.chunks.length && i <= liveRef.current.index + MAX_PREFETCH; i++) {
+        if (!liveRef.current.playing) return
         if (cacheRef.current.has(i)) continue // already cached
         try {
           await ensureChunk(i)
@@ -117,6 +142,7 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
   const playChunk = useCallback(
     async (i: number) => {
       const audio = audioRef.current
+      const generation = generationRef.current
       // Update the ref synchronously — patch()'s state update flushes async,
       // and when i is already cached we fall through to the liveRef check below
       // with no await in between, so a stale index here would wrongly abort playback.
@@ -133,6 +159,8 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
         await audio.play()
         patch({ buffering: false })
       } catch (e) {
+        // A reset aborted this request; the new document starts clean.
+        if (generation !== generationRef.current) return
         patch({ playing: false, buffering: false, error: String(e) })
       }
     },
@@ -190,6 +218,7 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
   }, [patch, playChunk, ensureAndPrefetch])
 
   const pause = useCallback(() => {
+    liveRef.current.playing = false
     audioRef.current.pause()
     patch({ playing: false })
   }, [patch])

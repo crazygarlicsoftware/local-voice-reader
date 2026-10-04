@@ -1,4 +1,7 @@
 {
+  "npm.autoDetect": "off",
+  "npm.enableScriptExplorer": true,
+  "npm.scriptExplorerAction": "run",
   "[typescript]": {
     "editor.defaultFormatter": "esbenp.prettier-vscode"
   },

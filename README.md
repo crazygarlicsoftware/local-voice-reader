@@ -30,6 +30,22 @@ cd server
 
 The app reuses an already-running sidecar rather than spawning a second one.
 
+### LAN access (e.g. for a remote worker to call `/speak`)
+
+By default the sidecar binds to loopback only. Set `READER_HOST=0.0.0.0` (and
+`READER_API_KEY=<a secret>`, so remote callers must send a matching
+`X-API-Key` header — every route except `/health` requires it once set)
+before launching:
+
+```bash
+READER_HOST=0.0.0.0 READER_API_KEY=changeme npm run dev
+```
+
+`POST /speak` accepts `"format": "opus"` (alongside the default `"wav"`) —
+transcodes via `ffmpeg`/`libopus` at 24kbps mono, ~8-10% of the WAV size,
+worth using for anything sent over the network (e.g. to Discord) instead of
+played back locally. Requires `ffmpeg` on `PATH` (`brew install ffmpeg`).
+
 ## Packaged build
 
 `npm run build:mac` (in `app/`) bundles `server/` — code and its `.venv` —
@@ -46,6 +62,14 @@ app isn't portable to another machine as-is.
   Space = play/pause, ←/→ = skip chunk. Speed (0.5–2×, pitch-preserving) and
   volume in the transport bar; **✕** next to the chunk counter clears the
   current document (and the draft text) to start over.
+- **Export narration** — open a document (or paste text and press *Read this*),
+  select a voice, then click **Export M4A…** and choose a save location. Exports
+  every section from the beginning using the selected language and playback
+  speed, even if playback is paused or partway through. Progress and cancellation
+  are available; playback pauses during export. The file is saved only after all
+  sections and encoding succeed. The output is compressed 64 kbps mono AAC
+  (about 29 MB per hour) in an M4A container. Requires `ffmpeg` on `PATH`
+  (`brew install ffmpeg`). Playback volume does not affect the exported audio.
 - **Voices tab** — create a cloned voice, two ways:
   1. **Upload a recording** — *Choose audio file…* (wav/mp3/m4a/aac/flac/ogg).
   2. **Record live in-app** — *● Record mic* to start, *■ Stop recording* to

@@ -7,9 +7,39 @@ there's no reason to hold this model resident from startup like the TTS one.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import tempfile
 import threading
+from pathlib import Path
 
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo-asr-fp16"
+
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
+
+
+def _is_video(path: Path) -> bool:
+    return path.suffix.lower() in _VIDEO_EXTENSIONS
+
+
+def _extract_audio(video_path: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg not found on PATH — required for video audio extraction")
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    tmp.close()
+    tmp_path = Path(tmp.name)
+    subprocess.run(
+        # -y: the temp file already exists (NamedTemporaryFile created it);
+        # without it ffmpeg refuses to overwrite yet still exits 0.
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-i", str(video_path),
+         "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
+         str(tmp_path)],
+        check=True,
+        capture_output=True,
+    )
+    return tmp_path
 
 
 class STTEngine:
@@ -31,6 +61,17 @@ class STTEngine:
 
     def transcribe(self, audio_path: str, language: str | None = None) -> str:
         self.load()
-        with self._lock:
-            result = self._model.generate(audio_path, language=language)
-        return result.text.strip()
+        path = Path(audio_path)
+        cleanup: Path | None = None
+        try:
+            if _is_video(path):
+                cleanup = _extract_audio(path)
+                audio_file: str = str(cleanup)
+            else:
+                audio_file = audio_path
+            with self._lock:
+                result = self._model.generate(audio_file, language=language)
+            return result.text.strip()
+        finally:
+            if cleanup is not None:
+                cleanup.unlink(missing_ok=True)

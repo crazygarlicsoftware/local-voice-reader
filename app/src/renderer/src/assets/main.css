@@ -203,6 +203,43 @@ button.link:hover {
 .doc-header .link {
   margin-left: auto;
 }
+.export-button {
+  margin-left: auto;
+}
+/* Always visible under the top bar, so exports stay in view after the article closes. */
+.export-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 16px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.export-job {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.export-name {
+  font-weight: 600;
+}
+.export-message {
+  flex: 1;
+  min-width: 0;
+}
+.export-job progress {
+  accent-color: var(--accent);
+}
+.export-error {
+  color: var(--err);
+}
 .doc-text {
   flex: 1;
   overflow-y: auto;

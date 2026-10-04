@@ -12,13 +12,14 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
-    "start": "electron-vite preview",
-    "dev": "electron-vite dev",
+    "test:export": "node --test tests/narrationExport.test.mjs tests/narrationQueue.test.mjs",
+    "start": "env -u ELECTRON_RUN_AS_NODE electron-vite preview",
+    "dev": "env -u ELECTRON_RUN_AS_NODE electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "postinstall": "electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win",
-    "build:mac": "electron-vite build && electron-builder --mac",
+    "build:mac": "electron-vite build && electron-builder --mac dir",
     "build:linux": "electron-vite build && electron-builder --linux"
   },
   "dependencies": {

@@ -29,16 +29,25 @@ import subprocess
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import soundfile as sf
-from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from speak_scheduler import SpeakScheduler
 from stt_engine import DEFAULT_MODEL as STT_MODEL
 from stt_engine import STTEngine
-from tts_engine import DEFAULT_MODEL, MODEL_CHOICES, TTSEngine, is_downloaded
+from tts_engine import DEFAULT_MODEL, DEFAULT_TEMPERATURE, MODEL_CHOICES, TTSEngine, is_downloaded
+
+# English text normalizer (TTS spoken-form expansion).
+# Traceability: TASK-REQ4-RDQ-001 (language gate), TASK-NFRREL-RDQ-001 (fail-open).
+# ART-1 local-first: normalizer is pure local text logic, zero network I/O
+# (NFR-SEC-001). It is invoked ONLY from the synthesis path below, never from
+# the render/display path (NFR-REL-002 / TASK-REQ6-RDQ-002: single call site).
+import normalizer as _normalizer
 
 _APP_SUPPORT = Path.home() / "Library" / "Application Support"
 APP_DIR = _APP_SUPPORT / "Local Voice Reader"
@@ -91,6 +100,8 @@ stt_engine = STTEngine()
 _speak_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 # Same constraint applies to the STT (Whisper) model, on its own thread.
 _stt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+# On-screen reading jumps ahead of M4A export sections on that one thread.
+_speak_scheduler = SpeakScheduler()
 
 
 @asynccontextmanager
@@ -107,7 +118,9 @@ app = FastAPI(title="Reader TTS sidecar", lifespan=lifespan)
 # The Electron renderer runs on a different origin than this sidecar
 # (http://localhost:5173 in dev, file:// in prod), so browser fetches are
 # cross-origin. Without CORS headers the renderer gets "Failed to fetch".
-# The sidecar binds to 127.0.0.1 only, so allowing all origins is safe here.
+# CORS is a browser-side check only — it does nothing against non-browser
+# LAN clients (e.g. a remote worker calling /speak directly), so it's not
+# what gates network exposure here; READER_API_KEY below is.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -115,11 +128,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Set READER_HOST=0.0.0.0 (see app/src/main/index.ts) to expose this sidecar
+# to the LAN. When doing that, also set READER_API_KEY so callers must send
+# a matching X-API-Key header; /health stays open (no audio/voice data) so
+# local polling keeps working either way. Unset = no auth, loopback-only.
+_API_KEY = os.environ.get("READER_API_KEY")
+
+
+@app.middleware("http")
+async def _require_api_key(request, call_next):
+    if _API_KEY and request.url.path != "/health":
+        if request.headers.get("x-api-key") != _API_KEY:
+            return Response(status_code=401, content="missing or invalid X-API-Key")
+    return await call_next(request)
+
 
 def _wav_bytes(audio, sr) -> bytes:
     buf = io.BytesIO()
     sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
     return buf.getvalue()
+
+
+# Opus at 24kbps mono is a well-known sweet spot for speech — near-transparent
+# quality at roughly 5-10% of the 16-bit PCM WAV size, which matters here since
+# the output crosses the network to Discord rather than staying on localhost.
+_OPUS_BITRATE = "24k"
+
+
+def _encoded_bytes(audio, sr, fmt: str) -> tuple[bytes, str]:
+    wav_bytes = _wav_bytes(audio, sr)
+    if fmt == "wav":
+        return wav_bytes, "audio/wav"
+    if fmt == "opus":
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "wav", "-i", "pipe:0",
+                    "-c:a", "libopus", "-b:a", _OPUS_BITRATE, "-vn",
+                    "-f", "ogg", "pipe:1",
+                ],
+                input=wav_bytes,
+                capture_output=True,
+                check=True,
+            )
+        except FileNotFoundError:
+            raise HTTPException(500, "ffmpeg not found on PATH — required for format=opus")
+        except subprocess.CalledProcessError as e:
+            raise HTTPException(500, f"ffmpeg opus encode failed: {e.stderr.decode(errors='replace')[:200]}")
+        return proc.stdout, "audio/ogg"
+    raise HTTPException(400, f"unknown format: {fmt!r}, choices: wav, opus")
 
 
 @app.get("/health")
@@ -200,21 +258,65 @@ class SpeakRequest(BaseModel):
     text: str
     voice_id: str
     language: str = "auto"
+    temperature: float = DEFAULT_TEMPERATURE
+    format: str = "wav"  # "wav" or "opus" — opus for anything crossing the network
+    # "background" is for M4A export: it waits until on-screen reading is idle.
+    priority: Literal["interactive", "background"] = "interactive"
+    # Export sends the model it started with, so one file never mixes two models.
+    expected_model: str | None = None
+
+
+class _ModelChanged(Exception):
+    pass
+
+
+def _synthesize_checked(req: SpeakRequest, text: str):
+    # Runs on _speak_executor, the same thread as switch_model, so the model
+    # cannot change between this check and synthesis.
+    if req.expected_model is not None and req.expected_model != engine.model_repo:
+        raise _ModelChanged
+    return engine.synthesize(text, req.voice_id, req.language, req.temperature)
 
 
 @app.post("/speak")
-async def speak(req: SpeakRequest):
+async def speak(req: SpeakRequest, request: Request):
+    # TASK-REQ4-RDQ-001 (US-REQ4-01 / AC-01..02): the English text normalizer is
+    # applied only when the detected/selected language is 'en' or 'auto'; for any
+    # other language the source text is passed to synthesis unchanged. The
+    # displayed text (req.text) is never modified — only the text handed to the
+    # synthesizer may be normalized (TASK-REQ6-RDQ-001 / US-REQ6-01 / AC-01).
     if not engine.loaded:
         raise HTTPException(503, "model still loading")
     if not req.text.strip():
         raise HTTPException(400, "empty text")
+
+    # TASK-NFRREL-RDQ-001 (NFR-REL-001 / DEC-OQ-001): fail-open wrapper. The
+    # normalize() call is wrapped so that on ANY exception it falls back to the
+    # original, un-normalized text and synthesis always proceeds. The normalizer
+    # is pure local logic (no network, ART-1), so a timeout is not expected; the
+    # wrapper exists so a future normalizer regression cannot block speech.
+    synth_text = req.text
+    if req.language in ("en", "auto"):
+        try:
+            synth_text = _normalizer.normalize(req.text)
+        except Exception:
+            synth_text = req.text
+
+    gate = _speak_scheduler.background() if req.priority == "background" else _speak_scheduler.interactive()
     try:
-        audio, sr = await asyncio.get_event_loop().run_in_executor(
-            _speak_executor, engine.synthesize, req.text, req.voice_id, req.language
-        )
+        async with gate:
+            # A cancelled export may have given up while it waited its turn.
+            if req.priority == "background" and await request.is_disconnected():
+                return Response(status_code=499)
+            audio, sr = await asyncio.get_event_loop().run_in_executor(
+                _speak_executor, _synthesize_checked, req, synth_text
+            )
+    except _ModelChanged:
+        raise HTTPException(409, "The voice model changed during export. Export again to use the new model.")
     except KeyError as e:
         raise HTTPException(404, str(e))
-    return Response(content=_wav_bytes(audio, sr), media_type="audio/wav")
+    content, media_type = _encoded_bytes(audio, sr, req.format)
+    return Response(content=content, media_type=media_type)
 
 
 @app.get("/voices")

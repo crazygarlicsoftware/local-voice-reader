@@ -10,6 +10,7 @@ import {
   type Voice
 } from './lib/tts'
 import { usePlayer } from './hooks/usePlayer'
+import { useNarrationExport } from './hooks/useNarrationExport'
 import { VoiceStudio } from './components/VoiceStudio'
 import { Transport } from './components/Transport'
 
@@ -41,6 +42,7 @@ export default function App(): React.JSX.Element {
   const [chunks, setChunks] = useState<string[]>([])
 
   const player = usePlayer(chunks, voiceId, language)
+  const narration = useNarrationExport()
   const activeChunkRef = useRef<HTMLSpanElement | null>(null)
 
   const refreshVoices = useCallback(async () => {
@@ -147,6 +149,18 @@ export default function App(): React.JSX.Element {
     setDraft('')
   }
 
+  // Queues the export and returns at once; reading continues and takes priority.
+  const exportDocument = (): void => {
+    if (!voiceId) return
+    void narration.enqueue({
+      chunks,
+      voiceId,
+      language,
+      rate: player.rate,
+      documentName: docName ?? 'narration'
+    })
+  }
+
   // Space toggles playback; arrows skip chunks (unless typing).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -199,7 +213,10 @@ export default function App(): React.JSX.Element {
           <button className={view === 'reader' ? 'active' : ''} onClick={() => setView('reader')}>
             Reader
           </button>
-          <button className={view === 'voices' ? 'active' : ''} onClick={() => setView('voices')}>
+          <button
+            className={view === 'voices' ? 'active' : ''}
+            onClick={() => setView('voices')}
+          >
             Voices
           </button>
         </nav>
@@ -226,8 +243,10 @@ export default function App(): React.JSX.Element {
           <select
             value={modelSize ?? ''}
             onChange={(e) => changeModel(e.target.value)}
-            disabled={!modelChoices.length || modelSwitching}
-            title="TTS model size"
+            disabled={!modelChoices.length || modelSwitching || narration.active}
+            title={
+              narration.active ? 'Model is locked until exports finish' : 'TTS model size'
+            }
           >
             {modelSize && !modelChoices.includes(modelSize) && (
               <option value={modelSize}>{modelSize} (custom)</option>
@@ -240,7 +259,7 @@ export default function App(): React.JSX.Element {
           </select>
           <button
             onClick={browseForModel}
-            disabled={modelSwitching}
+            disabled={modelSwitching || narration.active}
             title="Use a model folder already downloaded elsewhere on disk"
           >
             Browse…
@@ -279,6 +298,57 @@ export default function App(): React.JSX.Element {
         </div>
       )}
 
+      {(narration.jobs.length > 0 || narration.enqueueError) && (
+        <section className="export-tray" aria-label="M4A exports">
+          {narration.enqueueError && (
+            <div className="export-job export-error" role="alert">
+              <span className="export-message">{narration.enqueueError}</span>
+              <button onClick={narration.clearEnqueueError} title="Dismiss">
+                ✕
+              </button>
+            </div>
+          )}
+          {narration.jobs.map((job) => (
+            <div
+              key={job.id}
+              className={`export-job ${job.status === 'error' ? 'export-error' : ''}`}
+              role="status"
+            >
+              <span className="export-name">{job.documentName}</span>
+              <span className="export-message">
+                {job.status === 'queued'
+                  ? 'Waiting to export…'
+                  : job.status === 'running'
+                    ? !job.progress
+                      ? 'Starting export…'
+                      : job.progress.phase === 'encoding'
+                        ? 'Saving M4A…'
+                        : `Generating ${job.progress.completed} / ${job.progress.total} sections`
+                    : job.status === 'saved'
+                      ? `Saved to ${job.destination}`
+                      : job.status === 'error'
+                        ? job.message
+                        : 'Export cancelled.'}
+              </span>
+              {job.status === 'running' && job.progress && (
+                <progress
+                  max={job.progress.total}
+                  value={job.progress.completed}
+                  aria-label={`Export progress for ${job.documentName}`}
+                />
+              )}
+              {job.status === 'queued' || job.status === 'running' ? (
+                <button onClick={() => narration.cancel(job.id)}>Cancel</button>
+              ) : (
+                <button onClick={() => narration.dismiss(job.id)} title="Dismiss">
+                  ✕
+                </button>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
       {view === 'voices' ? (
         <VoiceStudio voices={voices} onChanged={refreshVoices} serverReady={serverReady} />
       ) : chunks.length === 0 ? (
@@ -300,6 +370,14 @@ export default function App(): React.JSX.Element {
           <div className="doc-header">
             <span className="doc-name">{docName}</span>
             <span className="doc-meta">{chunks.length} chunks</span>
+            <button
+              className="export-button"
+              onClick={exportDocument}
+              disabled={!serverReady || !voiceId || modelSwitching}
+              title="Save the entire document with the selected voice, language, and playback speed"
+            >
+              Export M4A…
+            </button>
           </div>
           <article className="doc-text">
             {chunks.map((c, i) => (

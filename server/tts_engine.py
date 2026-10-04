@@ -31,6 +31,21 @@ DEFAULT_MODEL = MODEL_CHOICES["0.6B"]
 # mlx-audio's Qwen3 wrapper expects ISO-ish lang codes; "auto" lets the model decide.
 SUPPORTED_LANGS = {"auto", "en", "zh", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"}
 
+# Default sampling temperature for generation. The mlx-audio default (0.9) lets each
+# independently-synthesized chunk roll its own prosody/emotion, which reads as the
+# narrator's tone randomly shifting chunk-to-chunk on multi-chunk documents. Lower
+# temperature trades a little expressiveness for a much steadier, more consistent voice.
+DEFAULT_TEMPERATURE = 0.6
+
+# Target RMS level (dBFS) chunks are normalized to before being returned, so
+# consecutive chunks — each synthesized independently — don't vary in loudness
+# in a way that reads as a tone/energy change between chunks.
+TARGET_DBFS = -20.0
+
+# Duration of the linear fade applied at the start/end of every chunk's audio,
+# so back-to-back chunk playback doesn't click at the boundary.
+FADE_SECONDS = 0.01
+
 
 def is_local_model_path(model_repo: str) -> bool:
     """Mirrors mlx_audio's own local-path-vs-hub-repo heuristic (mlx_audio.utils
@@ -72,6 +87,33 @@ def downloaded_bytes(model_repo: str) -> int:
     if not root.exists():
         return 0
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def _normalize_loudness(audio: np.ndarray, target_dbfs: float) -> np.ndarray:
+    """Scale audio to a target RMS level so independently-synthesized chunks play
+    back at a consistent perceived loudness instead of whatever level the model
+    happened to generate. Silent/near-silent audio is left untouched."""
+    rms = float(np.sqrt(np.mean(np.square(audio))))
+    if rms < 1e-9:
+        return audio
+    target_rms = 10 ** (target_dbfs / 20)
+    gain = target_rms / rms
+    # Cap the gain so near-silent artifacts don't get blown up into loud noise.
+    gain = min(gain, 10.0)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
+def _apply_fade(audio: np.ndarray, sr: int, fade_seconds: float) -> np.ndarray:
+    """Linear fade-in/out at the edges of a chunk so back-to-back chunk playback
+    doesn't click at the boundary."""
+    fade_len = min(int(sr * fade_seconds), len(audio) // 2)
+    if fade_len <= 0:
+        return audio
+    audio = audio.copy()
+    ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+    audio[:fade_len] *= ramp
+    audio[-fade_len:] *= ramp[::-1]
+    return audio
 
 
 @dataclass
@@ -218,9 +260,9 @@ class TTSEngine:
         return None
 
     def create_voice(self, name: str, ref_text: str, audio_path: Path) -> VoiceProfile:
-        """Register a new voice from any audio file (wav/mp3/m4a/...).
+        """Register a new voice from any audio or video file (wav/mp3/m4a/mp4/mov/...).
 
-        Normalizes to 24 kHz mono 16-bit WAV via afconvert (built into macOS).
+        Extracts the audio track and normalizes to 24 kHz mono 16-bit WAV via ffmpeg.
         """
         voice_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "voice"
         if self.get_voice(voice_id):
@@ -230,8 +272,10 @@ class TTSEngine:
         vdir.mkdir(parents=True)
         ref_wav = vdir / "ref.wav"
         subprocess.run(
-            ["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1",
-             str(audio_path), str(ref_wav)],
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-i", str(audio_path),
+             "-vn", "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1",
+             str(ref_wav)],
             check=True,
             capture_output=True,
         )
@@ -256,7 +300,11 @@ class TTSEngine:
     # -- synthesis -----------------------------------------------------------
 
     def synthesize(
-        self, text: str, voice_id: str, language: str = "auto"
+        self,
+        text: str,
+        voice_id: str,
+        language: str = "auto",
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> tuple[np.ndarray, int]:
         """Generate speech for one text chunk. Returns (float32 audio, sample_rate)."""
         if self._model is None:
@@ -274,31 +322,34 @@ class TTSEngine:
                     lang_code=language,
                     ref_audio=str(voice.ref_wav),
                     ref_text=voice.ref_text,
+                    temperature=temperature,
                 )
             )
         if not segments:
             raise RuntimeError("model produced no audio")
         sr = segments[0].sample_rate
-        
+
         # Copy all numpy arrays to CPU memory while still holding the lock.
         # This is critical — without it, intermediate MLX tensors pile up in GPU/executor
         # memory because MPS doesn't release them immediately after generation completes.
         cpu_audio = [np.asarray(s.audio) for s in segments]
         del segments  # free MLX tensor references while lock still held
-        
-        audio = np.concatenate(cpu_audio)
-        
+
+        audio = np.concatenate(cpu_audio).astype(np.float32)
+        audio = _normalize_loudness(audio, TARGET_DBFS)
+        audio = _apply_fade(audio, sr, FADE_SECONDS)
+
         import mlx.core as mx
         import gc
         import time
-        
-        # Clear MPS memory pool between synthesis calls. MLX keeps freed blocks in its internal 
-        # memory pool and doesn't release them back to macOS until forced, which causes progressive 
-        # slowdown after ~4 sequential synthesis calls as intermediate tensors pile up before any 
+
+        # Clear MPS memory pool between synthesis calls. MLX keeps freed blocks in its internal
+        # memory pool and doesn't release them back to macOS until forced, which causes progressive
+        # slowdown after ~4 sequential synthesis calls as intermediate tensors pile up before any
         # can be fully reclaimed by the OS.
         time.sleep(0.1)  # allow MPS scheduler to flush pending operations
-        
+
         gc.collect()
         mx.clear_cache()
-        
-        return audio.astype(np.float32), sr
+
+        return audio, sr

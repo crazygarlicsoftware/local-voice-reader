@@ -1,0 +1,23 @@
+# server/requirements.txt
+# Traceability: TASK-REQ5-RDQ-001 (US-REQ5-01 / AC-01)
+#
+# ART-2 (no copyleft): every dependency below is permissive-licensed
+# (MIT / BSD / Apache-2.0). License scan run per NFR-SEC-002
+# (TASK-NFRSEC-RDQ-002); results recorded in scripts/license_scan_results.md.
+#
+# NOTE: runtime inference deps (mlx-audio, etc.) are intentionally omitted —
+# this manifest scopes the normalizer feature's API + test surface. Merge with
+# the project's runtime environment as needed.
+
+# --- API boundary (existing FastAPI sidecar) ---
+fastapi
+uvicorn
+pydantic
+soundfile          # main.py:33 WAV encoding — required for `import main` to succeed
+
+# --- Test + benchmark tooling ---
+pytest              # TASK-REQ5-RDQ-001 discovery/run
+pytest-cov          # TASK-NFRMAINT-RDQ-001 coverage measurement (MIT)
+httpx               # FastAPI TestClient for integration / fail-open tests (BSD)
+pyloudnorm          # TASK-NFRREL-RDQ-002 LUFS benchmark (MIT)
+psutil              # TASK-NFRREL-RDQ-003 RSS sampling in soak script (BSD)
