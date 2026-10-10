@@ -1,7 +1,19 @@
+/** One prepared section, copied field by field so export can't drift from reading. */
+export interface NarrationSectionSnapshot {
+  id: string
+  synthesisText: string
+  /** Silence after this section at 1x speed; ignored after the last section. */
+  pauseAfterMs: number
+}
+
 export interface NarrationExportRequest {
-  chunks: string[]
+  sections: NarrationSectionSnapshot[]
   voiceId: string
+  voiceRevision: string
   language: string
+  /** The model repository reading used when the export was queued. */
+  expectedModel: string
+  profile: 'consistent-v1'
   rate: number
   documentName: string
 }

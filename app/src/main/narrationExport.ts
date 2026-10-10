@@ -60,25 +60,26 @@ function runEncoder(args: string[], options: ExportOptions, cwd?: string): Promi
   })
 }
 
-async function currentModel(options: ExportOptions): Promise<string> {
-  try {
-    const response = await fetch(`${options.sidecarUrl}/health`, { signal: options.signal })
-    const body = (await response.json()) as { model?: unknown; model_loaded?: unknown }
-    if (body.model_loaded === true && typeof body.model === 'string') return body.model
-  } catch {
-    options.signal.throwIfAborted()
-  }
-  throw new Error('The voice model is not ready. Wait for it to load, then export again.')
-}
+const nonEmpty = (value: unknown): boolean => typeof value === 'string' && value.length > 0
 
 export function validateNarrationRequest(request: NarrationExportRequest): void {
   if (
     !request ||
-    !Array.isArray(request.chunks) ||
-    request.chunks.length === 0 ||
-    request.chunks.some((chunk) => typeof chunk !== 'string' || !chunk.trim()) ||
-    typeof request.voiceId !== 'string' ||
-    !request.voiceId ||
+    !Array.isArray(request.sections) ||
+    request.sections.length === 0 ||
+    request.sections.some(
+      (section) =>
+        !section ||
+        typeof section.id !== 'string' ||
+        typeof section.synthesisText !== 'string' ||
+        !section.synthesisText.trim() ||
+        !Number.isInteger(section.pauseAfterMs) ||
+        section.pauseAfterMs < 0
+    ) ||
+    !nonEmpty(request.voiceId) ||
+    !nonEmpty(request.voiceRevision) ||
+    !nonEmpty(request.expectedModel) ||
+    request.profile !== 'consistent-v1' ||
     typeof request.language !== 'string' ||
     typeof request.documentName !== 'string' ||
     !Number.isFinite(request.rate) ||
@@ -89,7 +90,38 @@ export function validateNarrationRequest(request: NarrationExportRequest): void 
   }
 }
 
-/** Keep only one chunk in memory; publish the file only after encoding succeeds. */
+/** Sample rate of a canonical PCM WAV (what /speak returns): bytes 24-27 of the header. */
+function wavSampleRate(wav: Buffer): number {
+  const valid =
+    wav.length >= 44 &&
+    wav.toString('ascii', 0, 4) === 'RIFF' &&
+    wav.toString('ascii', 8, 12) === 'WAVE' &&
+    wav.toString('ascii', 12, 16) === 'fmt '
+  const rate = valid ? wav.readUInt32LE(24) : 0
+  if (!rate) throw new Error('Could not encode M4A: a section did not return a WAV file.')
+  return rate
+}
+
+/** 16-bit mono PCM silence, the same format as the sections, so concat accepts it. */
+function silentWav(sampleRate: number, durationMs: number): Buffer {
+  const samples = Math.round((sampleRate * durationMs) / 1000)
+  const wav = Buffer.alloc(44 + samples * 2)
+  wav.write('RIFF', 0)
+  wav.writeUInt32LE(wav.length - 8, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(sampleRate, 24)
+  wav.writeUInt32LE(sampleRate * 2, 28)
+  wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36)
+  wav.writeUInt32LE(samples * 2, 40)
+  return wav
+}
+
+/** Keep only one section in memory; publish the file only after encoding succeeds. */
 export async function exportNarration(
   request: NarrationExportRequest,
   options: ExportOptions
@@ -97,13 +129,12 @@ export async function exportNarration(
   validateNarrationRequest(request)
   await runEncoder(['-version'], options)
   options.signal.throwIfAborted()
-  const model = await currentModel(options)
   const temporary = await mkdtemp(join(dirname(options.destination), '.reader-export-'))
   try {
     const files: string[] = []
-    const total = request.chunks.length
+    const total = request.sections.length
     options.onProgress({ completed: 0, total, phase: 'generating' })
-    for (const [index, text] of request.chunks.entries()) {
+    for (const [index, section] of request.sections.entries()) {
       options.signal.throwIfAborted()
       const response = await fetch(`${options.sidecarUrl}/speak`, {
         method: 'POST',
@@ -112,13 +143,15 @@ export async function exportNarration(
           ...(options.apiKey ? { 'X-API-Key': options.apiKey } : {})
         },
         body: JSON.stringify({
-          text,
+          text: section.synthesisText,
           voice_id: request.voiceId,
           language: request.language,
           format: 'wav',
-          // Waits behind on-screen reading; fails if the model changes mid-export.
+          // Waits behind on-screen reading; fails if the model or voice changes mid-export.
           priority: 'background',
-          expected_model: model
+          profile: request.profile,
+          expected_model: request.expectedModel,
+          expected_voice_revision: request.voiceRevision
         }),
         signal: options.signal
       })
@@ -130,6 +163,15 @@ export async function exportNarration(
       const filename = `${String(index).padStart(8, '0')}.wav`
       await writeFile(join(temporary, filename), audio)
       files.push(`file '${filename}'`)
+      // The final atempo filter scales these pauses together with the speech.
+      if (index < total - 1 && section.pauseAfterMs > 0) {
+        const pause = `${String(index).padStart(8, '0')}-pause.wav`
+        await writeFile(
+          join(temporary, pause),
+          silentWav(wavSampleRate(audio), section.pauseAfterMs)
+        )
+        files.push(`file '${pause}'`)
+      }
       options.onProgress({ completed: index + 1, total, phase: 'generating' })
     }
     options.signal.throwIfAborted()

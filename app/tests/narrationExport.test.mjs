@@ -14,12 +14,24 @@ const { exportNarration } = await import(
 )
 
 const request = {
-  chunks: ['First section.', 'Second section.', 'Last section.'],
+  sections: [
+    { id: 's0', synthesisText: 'First section.', pauseAfterMs: 0 },
+    { id: 's1', synthesisText: 'Second section.', pauseAfterMs: 0 },
+    { id: 's2', synthesisText: 'Last section.', pauseAfterMs: 0 }
+  ],
   voiceId: 'test-voice',
+  voiceRevision: 'rev-1',
   language: 'en',
+  expectedModel: 'test/model',
+  profile: 'consistent-v1',
   rate: 1.25,
   documentName: 'example.md'
 }
+
+const withPauses = (pauses) => ({
+  ...request,
+  sections: request.sections.map((section, i) => ({ ...section, pauseAfterMs: pauses[i] }))
+})
 
 function tone(frequency) {
   const sampleRate = 24000
@@ -49,8 +61,10 @@ function tone(frequency) {
 async function fixture(t, respond) {
   const directory = await mkdtemp(join(tmpdir(), 'reader-export-test-'))
   const calls = []
+  const healthCalls = []
   const server = createServer(async (req, res) => {
     if (req.url === '/health') {
+      healthCalls.push(req.url)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ model: 'test/model', model_loaded: true }))
       return
@@ -73,6 +87,7 @@ async function fixture(t, respond) {
   return {
     directory,
     calls,
+    healthCalls,
     controller,
     progress,
     destination,
@@ -95,7 +110,7 @@ test('exports every section in order as compressed mono AAC, with the selected v
   await exportNarration(request, f.options)
   assert.deepEqual(
     f.calls.map((call) => call.body.text),
-    request.chunks
+    request.sections.map((section) => section.synthesisText)
   )
   for (const call of f.calls) {
     assert.equal(call.url, '/speak')
@@ -222,3 +237,95 @@ test('an encoder that ignores SIGTERM is force-stopped so the next export can st
   assert.ok(Date.now() - started < 6500)
   assert.equal(f.calls.length, 0)
 })
+
+/** Wraps the real ffmpeg and keeps a copy of the concat list it was given. */
+async function recordingFfmpeg(f) {
+  const wrapper = join(f.directory, 'recording-ffmpeg')
+  const listCopy = join(f.directory, 'concat-list.txt')
+  await writeFile(
+    wrapper,
+    `#!${process.execPath}
+const { copyFileSync, existsSync } = require('node:fs')
+const { spawnSync } = require('node:child_process')
+if (existsSync('sections.txt')) copyFileSync('sections.txt', ${JSON.stringify(listCopy)})
+const r = spawnSync('ffmpeg', process.argv.slice(2), { stdio: 'inherit' })
+process.exit(r.status ?? 1)
+`,
+    { mode: 0o755 }
+  )
+  f.options.ffmpegPath = wrapper
+  return async () => (await readFile(listCopy, 'utf8')).split('\n')
+}
+
+const duration = (file) =>
+  Number(
+    execFileSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file],
+      {
+        encoding: 'utf8'
+      }
+    )
+  )
+
+test('every section pins the profile, model and voice revision, with no /health lookup', async (t) => {
+  const f = await fixture(t, (_call, res) => res.end(tone(220)))
+  await exportNarration(request, f.options)
+  assert.equal(f.calls.length, 3)
+  for (const call of f.calls) {
+    assert.equal(call.body.profile, 'consistent-v1')
+    assert.equal(call.body.expected_model, 'test/model')
+    assert.equal(call.body.expected_voice_revision, 'rev-1')
+    assert.equal(call.body.priority, 'background')
+  }
+  assert.deepEqual(f.healthCalls, [])
+})
+
+test('a boundary pause becomes silence that the speed change scales with the speech', async (t) => {
+  const f = await fixture(t, (_call, res) => res.end(tone(220)))
+  const concatList = await recordingFfmpeg(f)
+  await exportNarration(withPauses([300, 0, 0]), f.options)
+  assert.ok(Math.abs(duration(f.destination) - (3 + 0.3) / 1.25) <= 0.05)
+  assert.deepEqual(await concatList(), [
+    "file '00000000.wav'",
+    "file '00000000-pause.wav'",
+    "file '00000001.wav'",
+    "file '00000002.wav'"
+  ])
+})
+
+test('a zero pause adds no file and the last section never gets a pause', async (t) => {
+  const f = await fixture(t, (_call, res) => res.end(tone(220)))
+  const concatList = await recordingFfmpeg(f)
+  await exportNarration(withPauses([0, 0, 600]), f.options)
+  assert.deepEqual(await concatList(), [
+    "file '00000000.wav'",
+    "file '00000001.wav'",
+    "file '00000002.wav'"
+  ])
+  assert.ok(Math.abs(duration(f.destination) - 3 / 1.25) <= 0.05)
+})
+
+for (const [label, change] of [
+  ['no sections', { sections: [] }],
+  [
+    'an empty section',
+    withPauses([0, 0, 0]).sections.map((s, i) => (i === 1 ? { ...s, synthesisText: '  ' } : s))
+  ],
+  ['a negative pause', withPauses([-1, 0, 0]).sections],
+  ['a fractional pause', withPauses([0.5, 0, 0]).sections],
+  ['a non-finite pause', withPauses([Number.NaN, 0, 0]).sections],
+  ['no voice revision', { voiceRevision: '' }],
+  ['no expected model', { expectedModel: '' }],
+  ['another profile', { profile: 'consistent-v2' }]
+]) {
+  test(`rejects a snapshot with ${label} before any request`, async (t) => {
+    const f = await fixture(t, (_call, res) => res.end(tone(220)))
+    const bad = Array.isArray(change) ? { ...request, sections: change } : { ...request, ...change }
+    await assert.rejects(
+      exportNarration(bad, f.options),
+      /Choose a document, voice, and playback speed before exporting\./
+    )
+    assert.equal(f.calls.length, 0)
+  })
+}

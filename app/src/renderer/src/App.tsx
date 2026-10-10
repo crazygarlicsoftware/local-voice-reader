@@ -273,11 +273,18 @@ export default function App(): React.JSX.Element {
 
   // Queues the export and returns at once; reading continues and takes priority.
   const exportDocument = (): void => {
-    if (!voiceId) return
+    if (!active || !identity) return
     void narration.enqueue({
-      chunks: synthesisTexts,
-      voiceId,
-      language,
+      sections: active.prepared.sections.map(({ id, synthesisText, pauseAfterMs }) => ({
+        id,
+        synthesisText,
+        pauseAfterMs
+      })),
+      voiceId: identity.voiceId,
+      voiceRevision: identity.voiceRevision,
+      language: identity.language,
+      expectedModel: identity.modelRepository,
+      profile: 'consistent-v1',
       rate: player.rate,
       documentName: docName ?? 'narration'
     })
@@ -470,7 +477,7 @@ export default function App(): React.JSX.Element {
                 <button
                   className="export-button"
                   onClick={exportDocument}
-                  disabled={!serverReady || !voiceId || modelSwitching}
+                  disabled={!serverReady || !identity || modelSwitching}
                   title="Save the entire document with the selected voice, language, and playback speed"
                 >
                   Export M4A…
