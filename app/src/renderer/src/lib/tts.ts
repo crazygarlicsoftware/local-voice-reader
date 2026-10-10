@@ -1,3 +1,5 @@
+import { IDENTITY_HEADER, decodeIdentityHeader, type SynthesisIdentity } from './synthesisIdentity'
+
 const BASE = 'http://127.0.0.1:8865'
 
 export interface Voice {
@@ -71,22 +73,36 @@ export async function listVoices(): Promise<Voice[]> {
   return body.voices
 }
 
-/** Synthesize one chunk; resolves to an object URL for an <audio> element. */
+export interface SpokenSection {
+  /** Object URL for an <audio> element; the caller revokes it. */
+  url: string
+  /** What the server says it generated; null if the header is absent or malformed. */
+  identity: SynthesisIdentity | null
+}
+
+/** Synthesize one section with the narration profile, pinned to the expected model and voice. */
 export async function speak(
   text: string,
-  voiceId: string,
-  language = 'auto',
+  requested: SynthesisIdentity,
   signal?: AbortSignal
-): Promise<string> {
+): Promise<SpokenSection> {
   const res = await fetch(`${BASE}/speak`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, voice_id: voiceId, language }),
+    body: JSON.stringify({
+      text,
+      voice_id: requested.voiceId,
+      language: requested.language,
+      profile: requested.profileId,
+      expected_model: requested.modelRepository,
+      expected_voice_revision: requested.voiceRevision
+    }),
     signal
   })
   if (!res.ok) throw new Error(`speak failed: ${res.status} ${await res.text()}`)
+  const identity = decodeIdentityHeader(res.headers.get(IDENTITY_HEADER))
   const blob = await res.blob()
-  return URL.createObjectURL(blob)
+  return { url: URL.createObjectURL(blob), identity }
 }
 
 export async function createVoice(

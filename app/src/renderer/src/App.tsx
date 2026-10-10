@@ -9,7 +9,7 @@ import {
   type DownloadProgress,
   type Voice
 } from './lib/tts'
-import { encodeIdentity, type SynthesisIdentity } from './lib/synthesisIdentity'
+import type { SynthesisIdentity } from './lib/synthesisIdentity'
 import { usePlayer } from './hooks/usePlayer'
 import { useNarrationExport } from './hooks/useNarrationExport'
 import { VoiceStudio } from './components/VoiceStudio'
@@ -74,9 +74,6 @@ export default function App(): React.JSX.Element {
   })
 
   const sections = active?.prepared.sections ?? EMPTY_SECTIONS
-  // The player still takes plain text until Step 4b moves it onto sections.
-  const synthesisTexts = useMemo(() => sections.map((s) => s.synthesisText), [sections])
-  const player = usePlayer(synthesisTexts, voiceId, language)
   const narration = useNarrationExport()
 
   const voiceRevision = voices.find((v) => v.id === voiceId)?.revision ?? null
@@ -93,13 +90,13 @@ export default function App(): React.JSX.Element {
         : null,
     [language, modelRepo, voiceId, voiceRevision]
   )
-  // Any identity change (including a model switched outside this window, seen by the
-  // health poll) stops reading and drops its audio.
-  const identityKey = identity ? encodeIdentity(identity) : null
-  const stopPlayer = player.stop
-  useEffect(() => {
-    stopPlayer()
-  }, [identityKey, stopPlayer])
+  // The player stops and drops mismatched audio whenever the document or any identity
+  // component changes (including a model switched outside this window, seen by the poll).
+  const playerDoc = useMemo(
+    () => (active ? { key: active.sourceId, prepared: active.prepared } : null),
+    [active]
+  )
+  const player = usePlayer(playerDoc, identity)
   const activeChunkRef = useRef<HTMLSpanElement | null>(null)
 
   const refreshVoices = useCallback(async () => {
