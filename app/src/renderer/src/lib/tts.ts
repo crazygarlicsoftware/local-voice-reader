@@ -5,6 +5,8 @@ export interface Voice {
   name: string
   ref_text: string
   created: number
+  /** Changes when the audio behind this id changes (delete + recreate), never on rename. */
+  revision: string
 }
 
 export interface DownloadProgress {

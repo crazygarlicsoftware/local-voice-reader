@@ -2,16 +2,20 @@
 
 Voice profiles live on disk as one directory per voice:
     <voices_dir>/<voice_id>/ref.wav   - reference audio, 24 kHz mono WAV
-    <voices_dir>/<voice_id>/meta.json - {"id", "name", "ref_text", "created"}
+    <voices_dir>/<voice_id>/meta.json - {"id", "name", "ref_text", "created", "revision"}
 
-MLX generation is not thread-safe; all synthesis is serialized by a lock.
+MLX generation is not thread-safe; all synthesis is serialized by a lock. The same lock
+guards the voice registry, so a voice can't change under an in-flight generation.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -150,6 +154,20 @@ def _apply_fade(audio: np.ndarray, sr: int, fade_seconds: float) -> np.ndarray:
     return audio
 
 
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Write JSON so readers only ever see the old file or the complete new one."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 @dataclass
 class VoiceProfile:
     id: str
@@ -157,6 +175,9 @@ class VoiceProfile:
     ref_text: str
     created: float
     ref_wav: Path
+    # Changes whenever the reference audio/text behind this id changes (delete +
+    # recreate), never on rename. Empty only for a voice not yet migrated.
+    revision: str = ""
 
     def to_public(self) -> dict:
         return {
@@ -164,6 +185,7 @@ class VoiceProfile:
             "name": self.name,
             "ref_text": self.ref_text,
             "created": self.created,
+            "revision": self.revision,
         }
 
 
@@ -285,9 +307,10 @@ class TTSEngine:
                         ref_text=meta["ref_text"],
                         created=meta["created"],
                         ref_wav=meta_path.parent / "ref.wav",
+                        revision=meta.get("revision", ""),
                     )
                 )
-            except (json.JSONDecodeError, KeyError):
+            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
                 continue
         return profiles
 
@@ -301,53 +324,89 @@ class TTSEngine:
                 return p
         return None
 
-    def create_voice(self, name: str, ref_text: str, audio_path: Path) -> VoiceProfile:
-        """Register a new voice from any audio or video file (wav/mp3/m4a/mp4/mov/...).
+    def migrate_voice_revisions(self) -> None:
+        """Give every voice saved before revisions existed one. Idempotent."""
+        with self._lock:
+            for meta_path in sorted(self.voices_dir.glob("*/meta.json")):
+                try:
+                    meta = json.loads(meta_path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(meta, dict) or meta.get("revision"):
+                    continue
+                meta["revision"] = uuid.uuid4().hex
+                _atomic_write_json(meta_path, meta)
 
-        Extracts the audio track and normalizes to 24 kHz mono 16-bit WAV via ffmpeg.
+    # Registering a voice is two calls so ffmpeg never runs while holding the lock:
+    # convert_reference_audio() (any thread), then commit_voice() (on _speak_executor).
+
+    def convert_reference_audio(self, audio_path: Path) -> Path:
+        """Extract the audio track of any audio or video file (wav/mp3/m4a/mp4/mov/...)
+        to 24 kHz mono 16-bit WAV in a new temporary directory.
+
+        Takes no lock, so it can run in any thread. Returns the staged directory,
+        which holds ref.wav; the caller removes it once commit_voice() is done.
         """
-        voice_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "voice"
-        if self.get_voice(voice_id):
-            voice_id = f"{voice_id}-{uuid.uuid4().hex[:6]}"
+        staged = Path(tempfile.mkdtemp(prefix="voice-"))
+        try:
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-i", str(audio_path),
+                 "-vn", "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1",
+                 str(staged / "ref.wav")],
+                check=True,
+                capture_output=True,
+            )
+        except BaseException:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
+        return staged
 
-        vdir = self.voices_dir / voice_id
-        vdir.mkdir(parents=True)
-        ref_wav = vdir / "ref.wav"
-        subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error",
-             "-i", str(audio_path),
-             "-vn", "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1",
-             str(ref_wav)],
-            check=True,
-            capture_output=True,
-        )
-        meta = {
-            "id": voice_id,
-            "name": name,
-            "ref_text": ref_text,
-            "created": time.time(),
-        }
-        (vdir / "meta.json").write_text(json.dumps(meta, indent=2))
-        return VoiceProfile(ref_wav=ref_wav, **meta)
+    def commit_voice(self, name: str, ref_text: str, staged_dir: Path) -> VoiceProfile:
+        """Move a staged ref.wav into the library under a fresh id and revision.
+
+        Runs on _speak_executor under the lock, so it can't race a generation
+        reading the same voice.
+        """
+        with self._lock:
+            voice_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "voice"
+            # A directory without meta.json (e.g. an interrupted create) still blocks the id.
+            if (self.voices_dir / voice_id).exists():
+                voice_id = f"{voice_id}-{uuid.uuid4().hex[:6]}"
+            vdir = self.voices_dir / voice_id
+            vdir.mkdir(parents=True)
+            ref_wav = vdir / "ref.wav"
+            shutil.move(str(staged_dir / "ref.wav"), ref_wav)  # staged dir may be on another volume
+            meta = {
+                "id": voice_id,
+                "name": name,
+                "ref_text": ref_text,
+                "created": time.time(),
+                "revision": uuid.uuid4().hex,
+            }
+            _atomic_write_json(vdir / "meta.json", meta)
+            return VoiceProfile(ref_wav=ref_wav, **meta)
 
     def rename_voice(self, voice_id: str, name: str) -> VoiceProfile | None:
-        """Change a voice's display name; its id (and directory) stay the same."""
-        meta_path = self.voices_dir / voice_id / "meta.json"
-        if not meta_path.exists():
-            return None
-        meta = json.loads(meta_path.read_text())
-        meta["name"] = name
-        meta_path.write_text(json.dumps(meta, indent=2))
-        return self.get_voice(voice_id)
+        """Change a voice's display name; its id, directory and revision stay the same."""
+        with self._lock:
+            meta_path = self.voices_dir / voice_id / "meta.json"
+            if not meta_path.exists():
+                return None
+            meta = json.loads(meta_path.read_text())
+            meta["name"] = name
+            _atomic_write_json(meta_path, meta)
+            return self._get_voice_locked(voice_id)
 
     def delete_voice(self, voice_id: str) -> bool:
-        vdir = self.voices_dir / voice_id
-        if not (vdir / "meta.json").exists():
-            return False
-        for f in vdir.iterdir():
-            f.unlink()
-        vdir.rmdir()
-        return True
+        with self._lock:
+            vdir = self.voices_dir / voice_id
+            if not (vdir / "meta.json").exists():
+                return False
+            for f in vdir.iterdir():
+                f.unlink()
+            vdir.rmdir()
+            return True
 
     # -- synthesis -----------------------------------------------------------
 

@@ -25,6 +25,7 @@ import base64
 import concurrent.futures
 import io
 import json
+import shutil
 import subprocess
 import tempfile
 from contextlib import asynccontextmanager
@@ -33,6 +34,7 @@ from typing import Literal
 
 import soundfile as sf
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -106,10 +108,14 @@ _speak_scheduler = SpeakScheduler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    loop = asyncio.get_event_loop()
+    # Every voice needs a revision before any request can read one. This only
+    # touches small meta.json files, so it's quick, but it takes the engine lock.
+    await loop.run_in_executor(_speak_executor, engine.migrate_voice_revisions)
     # Load the TTS model off the event loop so /health responds during startup.
     # STT loads lazily on first /transcribe call instead — it's used rarely
     # (once per new voice) and shouldn't slow down every app launch.
-    asyncio.get_event_loop().run_in_executor(_speak_executor, engine.load)
+    loop.run_in_executor(_speak_executor, engine.load)
     yield
 
 
@@ -321,6 +327,8 @@ async def speak(req: SpeakRequest, request: Request):
 
 @app.get("/voices")
 def list_voices():
+    # Plain def: FastAPI runs it in a worker thread, so waiting on the engine
+    # lock (held for a whole streamed section) doesn't block the event loop.
     return {"voices": [v.to_public() for v in engine.list_voices()]}
 
 
@@ -342,12 +350,19 @@ async def create_voice(
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(await audio.read())
         tmp_path = Path(tmp.name)
+    staged: Path | None = None
     try:
-        profile = engine.create_voice(name, ref_text, tmp_path)
+        # ffmpeg runs without the engine lock; only the registry write takes it.
+        staged = await run_in_threadpool(engine.convert_reference_audio, tmp_path)
+        profile = await asyncio.get_event_loop().run_in_executor(
+            _speak_executor, engine.commit_voice, name, ref_text, staged
+        )
     except subprocess.CalledProcessError as e:
         raise HTTPException(400, f"could not convert audio: {e.stderr.decode()[:200]}")
     finally:
         tmp_path.unlink(missing_ok=True)
+        if staged is not None:
+            shutil.rmtree(staged, ignore_errors=True)
 
     # Synthesize a short preview so the UI can play it before the user commits.
     try:
@@ -366,19 +381,24 @@ class RenameVoiceRequest(BaseModel):
 
 
 @app.patch("/voices/{voice_id}")
-def rename_voice(voice_id: str, req: RenameVoiceRequest):
+async def rename_voice(voice_id: str, req: RenameVoiceRequest):
     name = req.name.strip()
     if not name:
         raise HTTPException(400, "name must not be empty")
-    profile = engine.rename_voice(voice_id, name)
+    profile = await asyncio.get_event_loop().run_in_executor(
+        _speak_executor, engine.rename_voice, voice_id, name
+    )
     if profile is None:
         raise HTTPException(404, "no such voice")
     return {"voice": profile.to_public()}
 
 
 @app.delete("/voices/{voice_id}")
-def delete_voice(voice_id: str):
-    if not engine.delete_voice(voice_id):
+async def delete_voice(voice_id: str):
+    deleted = await asyncio.get_event_loop().run_in_executor(
+        _speak_executor, engine.delete_voice, voice_id
+    )
+    if not deleted:
         raise HTTPException(404, "no such voice")
     return {"deleted": voice_id}
 
