@@ -16,13 +16,13 @@ from speak_scheduler import SpeakScheduler
 def synth_log(monkeypatch):
     log: list[str] = []
 
-    def fake_synthesize(text, voice_id, language="auto", temperature=0.6):
+    def fake_synthesize_request(text, voice_id, language, params, expected=None):
         time.sleep(0.1)
         log.append(text)
-        return (np.zeros(64, dtype=np.float32), 22050)
+        return (np.zeros(64, dtype=np.float32), 22050, None)
 
     monkeypatch.setattr(main.engine, "_model", object())  # engine.loaded -> True
-    monkeypatch.setattr(main.engine, "synthesize", fake_synthesize)
+    monkeypatch.setattr(main.engine, "synthesize_request", fake_synthesize_request)
     monkeypatch.setattr(main, "_normalizer", type("N", (), {"normalize": staticmethod(lambda t: t)}))
     monkeypatch.setattr(main, "_speak_scheduler", SpeakScheduler(holdoff=0.3))
     return log

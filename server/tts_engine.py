@@ -79,6 +79,25 @@ NARRATION_PROFILES: dict[str, GenerationParams] = {
 }
 
 
+class UnknownProfile(ValueError):
+    pass
+
+
+class ProfileConflict(ValueError):
+    pass
+
+
+def resolve_profile(profile_id: str | None, temperature: float | None) -> GenerationParams:
+    """The one place a request's profile/temperature become generation settings."""
+    if profile_id is None:  # legacy: identical to the call made before profiles existed
+        return GenerationParams(temperature=DEFAULT_TEMPERATURE if temperature is None else temperature)
+    if profile_id not in NARRATION_PROFILES:
+        raise UnknownProfile(profile_id)
+    if temperature is not None:
+        raise ProfileConflict("temperature cannot be combined with a profile")
+    return NARRATION_PROFILES[profile_id]
+
+
 @dataclass(frozen=True)
 class StreamStart:
     sample_rate: int
@@ -417,23 +436,44 @@ class TTSEngine:
         language: str = "auto",
         temperature: float = DEFAULT_TEMPERATURE,
     ) -> tuple[np.ndarray, int]:
-        """Generate speech for one text chunk. Returns (float32 audio, sample_rate)."""
+        """Generate speech for one text chunk. Returns (float32 audio, sample_rate).
+
+        Legacy entry point (voice preview, warm-up); /speak uses synthesize_request().
+        """
+        audio, sr, _ = self.synthesize_request(
+            text, voice_id, language, resolve_profile(None, temperature)
+        )
+        return audio, sr
+
+    def synthesize_request(
+        self,
+        text: str,
+        voice_id: str,
+        language: str,
+        params: GenerationParams,
+        expected=None,
+    ) -> tuple[np.ndarray, int, "SynthesisIdentity | None"]:
+        """Generate one complete section. Returns (float32 audio, sample_rate, identity).
+
+        identity is None until Step 5b adds the executor-side identity check (which
+        will use `expected`).
+        """
         if self._model is None:
             raise RuntimeError("model not loaded")
-        voice = self.get_voice(voice_id)
-        if voice is None:
-            raise KeyError(f"unknown voice: {voice_id}")
         if language not in SUPPORTED_LANGS:
             language = "auto"
 
         with self._lock:
+            voice = self._get_voice_locked(voice_id)
+            if voice is None:
+                raise KeyError(f"unknown voice: {voice_id}")
             segments = list(
                 self._model.generate(
                     text=text,
                     lang_code=language,
                     ref_audio=str(voice.ref_wav),
                     ref_text=voice.ref_text,
-                    temperature=temperature,
+                    **params.model_kwargs(),
                 )
             )
             if not segments:
@@ -450,20 +490,14 @@ class TTSEngine:
         audio = _normalize_loudness(audio, TARGET_DBFS)
         audio = _apply_fade(audio, sr, FADE_SECONDS)
 
-        import mlx.core as mx
-        import gc
-        import time
-
         # Clear MPS memory pool between synthesis calls. MLX keeps freed blocks in its internal
         # memory pool and doesn't release them back to macOS until forced, which causes progressive
         # slowdown after ~4 sequential synthesis calls as intermediate tensors pile up before any
         # can be fully reclaimed by the OS.
         time.sleep(0.1)  # allow MPS scheduler to flush pending operations
+        self._release_mlx_memory()
 
-        gc.collect()
-        mx.clear_cache()
-
-        return audio, sr
+        return audio, sr, None
 
     def stream_synthesize(self, text, voice_id, language, params, sink, stop, on_started,
                           *, expected=None) -> None:

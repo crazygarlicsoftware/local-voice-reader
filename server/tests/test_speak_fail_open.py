@@ -25,11 +25,11 @@ class _RaisingNormalizer:
 
 
 def _capture_synthesize(captured: dict):
-    def fake_synthesize(text, voice_id, language="auto", temperature=0.6):
+    def fake_synthesize_request(text, voice_id, language, params, expected=None):
         captured["text"] = text
         captured["language"] = language
-        return (np.zeros(64, dtype=np.float32), 22050)
-    return fake_synthesize
+        return (np.zeros(64, dtype=np.float32), 22050, None)
+    return fake_synthesize_request
 
 
 @pytest.fixture()
@@ -46,7 +46,7 @@ def test_task_nfrrel_rdq_001_ac_01(client, monkeypatch):
     monkeypatch.setattr(main, "_normalizer", _RaisingNormalizer())
 
     captured: dict = {}
-    monkeypatch.setattr(main.engine, "synthesize", _capture_synthesize(captured))
+    monkeypatch.setattr(main.engine, "synthesize_request", _capture_synthesize(captured))
 
     source = "It has 128MB of RAM."
     resp = client.post(
@@ -73,7 +73,7 @@ def test_task_nfrrel_rdq_001_ac_02(client, monkeypatch):
 
     monkeypatch.setattr(main, "_normalizer", _CountingRaisingNormalizer())
     captured: dict = {}
-    monkeypatch.setattr(main.engine, "synthesize", _capture_synthesize(captured))
+    monkeypatch.setattr(main.engine, "synthesize_request", _capture_synthesize(captured))
 
     source = "It has 128MB of RAM."
     resp = client.post(

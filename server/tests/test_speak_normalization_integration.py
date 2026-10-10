@@ -24,11 +24,11 @@ import main
 
 def _capture_synthesize(captured: dict, source_text: str):
     """Build a fake engine.synthesize that records its text arg + returns audio."""
-    def fake_synthesize(text, voice_id, language="auto", temperature=0.6):
+    def fake_synthesize_request(text, voice_id, language, params, expected=None):
         captured["text"] = text
         captured["language"] = language
-        return (np.zeros(64, dtype=np.float32), 22050)
-    return fake_synthesize
+        return (np.zeros(64, dtype=np.float32), 22050, None)
+    return fake_synthesize_request
 
 
 @pytest.fixture()
@@ -46,7 +46,7 @@ def test_task_req4_rdq_001_ac_01(client, monkeypatch):
     for lang in ("en", "auto"):
         captured: dict = {}
         monkeypatch.setattr(
-            main.engine, "synthesize", _capture_synthesize(captured, "irrelevant")
+            main.engine, "synthesize_request", _capture_synthesize(captured, "irrelevant")
         )
         source = "It has 128MB of RAM."
         resp = client.post(
@@ -65,7 +65,7 @@ def test_task_req4_rdq_001_ac_02(client, monkeypatch):
     synthesize() un-normalized."""
     captured: dict = {}
     monkeypatch.setattr(
-        main.engine, "synthesize", _capture_synthesize(captured, "irrelevant")
+        main.engine, "synthesize_request", _capture_synthesize(captured, "irrelevant")
     )
     source = "It has 128MB of RAM."
     resp = client.post(
@@ -87,7 +87,7 @@ def test_task_req6_rdq_001_ac_01(client, monkeypatch):
     """
     captured: dict = {}
     monkeypatch.setattr(
-        main.engine, "synthesize", _capture_synthesize(captured, "irrelevant")
+        main.engine, "synthesize_request", _capture_synthesize(captured, "irrelevant")
     )
     source = "It has 128MB of RAM."
     resp = client.post(

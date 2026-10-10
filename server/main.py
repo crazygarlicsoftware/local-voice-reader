@@ -42,7 +42,16 @@ from pydantic import BaseModel
 from speak_scheduler import SpeakScheduler
 from stt_engine import DEFAULT_MODEL as STT_MODEL
 from stt_engine import STTEngine
-from tts_engine import DEFAULT_MODEL, DEFAULT_TEMPERATURE, MODEL_CHOICES, TTSEngine, is_downloaded
+from tts_engine import (
+    DEFAULT_MODEL,
+    MODEL_CHOICES,
+    GenerationParams,
+    ProfileConflict,
+    TTSEngine,
+    UnknownProfile,
+    is_downloaded,
+    resolve_profile,
+)
 
 # English text normalizer (TTS spoken-form expansion).
 # Traceability: TASK-REQ4-RDQ-001 (language gate), TASK-NFRREL-RDQ-001 (fail-open).
@@ -264,7 +273,10 @@ class SpeakRequest(BaseModel):
     text: str
     voice_id: str
     language: str = "auto"
-    temperature: float = DEFAULT_TEMPERATURE
+    # Legacy knob; None means the engine default. Can't be combined with `profile`.
+    temperature: float | None = None
+    # A frozen narration profile (e.g. "consistent-v1"). None keeps the legacy call.
+    profile: str | None = None
     format: str = "wav"  # "wav" or "opus" — opus for anything crossing the network
     # "background" is for M4A export: it waits until on-screen reading is idle.
     priority: Literal["interactive", "background"] = "interactive"
@@ -276,12 +288,25 @@ class _ModelChanged(Exception):
     pass
 
 
-def _synthesize_checked(req: SpeakRequest, text: str):
+def _synthesize_checked(req: SpeakRequest, text: str, params: GenerationParams):
     # Runs on _speak_executor, the same thread as switch_model, so the model
     # cannot change between this check and synthesis.
     if req.expected_model is not None and req.expected_model != engine.model_repo:
         raise _ModelChanged
-    return engine.synthesize(text, req.voice_id, req.language, req.temperature)
+    return engine.synthesize_request(text, req.voice_id, req.language, params)
+
+
+def _error(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status, {"code": code, "message": message})
+
+
+def _resolve_params(req: SpeakRequest) -> GenerationParams:
+    try:
+        return resolve_profile(req.profile, req.temperature)
+    except UnknownProfile:
+        raise _error(422, "unknown_profile", f"unknown narration profile: {req.profile!r}")
+    except ProfileConflict as e:
+        raise _error(422, "profile_conflict", str(e))
 
 
 @app.post("/speak")
@@ -295,6 +320,7 @@ async def speak(req: SpeakRequest, request: Request):
         raise HTTPException(503, "model still loading")
     if not req.text.strip():
         raise HTTPException(400, "empty text")
+    params = _resolve_params(req)
 
     # TASK-NFRREL-RDQ-001 (NFR-REL-001 / DEC-OQ-001): fail-open wrapper. The
     # normalize() call is wrapped so that on ANY exception it falls back to the
@@ -314,8 +340,8 @@ async def speak(req: SpeakRequest, request: Request):
             # A cancelled export may have given up while it waited its turn.
             if req.priority == "background" and await request.is_disconnected():
                 return Response(status_code=499)
-            audio, sr = await asyncio.get_event_loop().run_in_executor(
-                _speak_executor, _synthesize_checked, req, synth_text
+            audio, sr, _identity = await asyncio.get_event_loop().run_in_executor(
+                _speak_executor, _synthesize_checked, req, synth_text, params
             )
     except _ModelChanged:
         raise HTTPException(409, "The voice model changed during export. Export again to use the new model.")
