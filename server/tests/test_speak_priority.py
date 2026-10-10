@@ -25,6 +25,7 @@ def synth_log(monkeypatch):
     monkeypatch.setattr(main.engine, "synthesize_request", fake_synthesize_request)
     monkeypatch.setattr(main, "_normalizer", type("N", (), {"normalize": staticmethod(lambda t: t)}))
     monkeypatch.setattr(main, "_speak_scheduler", SpeakScheduler(holdoff=0.3))
+    monkeypatch.setattr(main.app.state.deps, "scheduler", main._speak_scheduler)
     return log
 
 

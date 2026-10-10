@@ -49,6 +49,7 @@ def engine(tmp_path, monkeypatch):
     engine._model = RecordingModel()
     engine._release_mlx_memory = lambda: None
     monkeypatch.setattr(main, "engine", engine)
+    monkeypatch.setattr(main.app.state.deps, "engine", engine)
     monkeypatch.setattr(main, "_normalizer", type("N", (), {"normalize": staticmethod(lambda t: t)}))
     return engine
 

@@ -158,6 +158,7 @@ def test_voices_endpoint_lists_revision_and_patch_delete_use_the_executor(
     engine, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(main, "engine", engine)
+    monkeypatch.setattr(main.app.state.deps, "engine", engine)
     voice = engine.commit_voice("Narrator", "hello", _stage(tmp_path))
     executor_thread = main._speak_executor.submit(threading.get_ident).result()
     seen_threads: list[int] = []
@@ -198,6 +199,7 @@ def test_voices_endpoint_lists_revision_and_patch_delete_use_the_executor(
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_create_voice_endpoint_converts_then_commits(engine, monkeypatch):
     monkeypatch.setattr(main, "engine", engine)
+    monkeypatch.setattr(main.app.state.deps, "engine", engine)
     monkeypatch.setattr(engine, "_model", object())  # engine.loaded -> True; preview fails quietly
     buf = io.BytesIO()
     sf.write(buf, np.zeros(2400, dtype=np.float32), 24000, format="WAV")

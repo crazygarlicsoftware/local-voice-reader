@@ -29,11 +29,12 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import soundfile as sf
-from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -42,6 +43,7 @@ from pydantic import BaseModel
 from speak_scheduler import SpeakScheduler
 from stt_engine import DEFAULT_MODEL as STT_MODEL
 from stt_engine import STTEngine
+from streaming_audio import OpusWebmEncoder, StreamingCapability
 from tts_engine import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
@@ -115,33 +117,31 @@ _stt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 _speak_scheduler = SpeakScheduler()
 
 
+@dataclass
+class AppDeps:
+    """Everything the routes use that a test may want to replace with a fake."""
+
+    engine: TTSEngine
+    scheduler: SpeakScheduler
+    encoder_factory: Callable[[int], OpusWebmEncoder]
+    # The one thread that may touch the TTS model (see _speak_executor above).
+    speak_executor: concurrent.futures.Executor
+    capability: StreamingCapability | None = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    deps: AppDeps = app.state.deps
     loop = asyncio.get_event_loop()
     # Every voice needs a revision before any request can read one. This only
     # touches small meta.json files, so it's quick, but it takes the engine lock.
-    await loop.run_in_executor(_speak_executor, engine.migrate_voice_revisions)
+    await loop.run_in_executor(deps.speak_executor, deps.engine.migrate_voice_revisions)
     # Load the TTS model off the event loop so /health responds during startup.
     # STT loads lazily on first /transcribe call instead — it's used rarely
     # (once per new voice) and shouldn't slow down every app launch.
-    loop.run_in_executor(_speak_executor, engine.load)
+    loop.run_in_executor(deps.speak_executor, deps.engine.load)
     yield
 
-
-app = FastAPI(title="Reader TTS sidecar", lifespan=lifespan)
-
-# The Electron renderer runs on a different origin than this sidecar
-# (http://localhost:5173 in dev, file:// in prod), so browser fetches are
-# cross-origin. Without CORS headers the renderer gets "Failed to fetch".
-# CORS is a browser-side check only — it does nothing against non-browser
-# LAN clients (e.g. a remote worker calling /speak directly), so it's not
-# what gates network exposure here; READER_API_KEY below is.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # Set READER_HOST=0.0.0.0 (see app/src/main/index.ts) to expose this sidecar
 # to the LAN. When doing that, also set READER_API_KEY so callers must send
@@ -150,12 +150,14 @@ app.add_middleware(
 _API_KEY = os.environ.get("READER_API_KEY")
 
 
-@app.middleware("http")
 async def _require_api_key(request, call_next):
     if _API_KEY and request.url.path != "/health":
         if request.headers.get("x-api-key") != _API_KEY:
             return Response(status_code=401, content="missing or invalid X-API-Key")
     return await call_next(request)
+
+
+router = APIRouter()
 
 
 def _wav_bytes(audio, sr) -> bytes:
@@ -195,8 +197,9 @@ def _encoded_bytes(audio, sr, fmt: str) -> tuple[bytes, str]:
     raise HTTPException(400, f"unknown format: {fmt!r}, choices: wav, opus")
 
 
-@app.get("/health")
-def health():
+@router.get("/health")
+def health(request: Request):
+    engine = request.app.state.deps.engine
     # Skip the cache scan once actually loaded — no need to re-check on every poll.
     downloaded = engine.loaded or is_downloaded(engine.model_repo)
     return {
@@ -234,8 +237,10 @@ def _resolve_model_repo(req: ModelRequest) -> str:
     raise HTTPException(400, "must provide either 'size' or 'path'")
 
 
-@app.post("/model")
-async def set_model(req: ModelRequest):
+@router.post("/model")
+async def set_model(req: ModelRequest, request: Request):
+    deps = request.app.state.deps
+    engine = deps.engine
     repo = _resolve_model_repo(req)
     # Must run on _speak_executor (same thread as load/synthesize — see comment
     # above its definition). TTSEngine's own lock also serializes this against
@@ -243,15 +248,17 @@ async def set_model(req: ModelRequest):
     # new model before discarding the old one, so a failure here leaves the
     # previously working model in place.
     try:
-        await asyncio.get_event_loop().run_in_executor(_speak_executor, engine.switch_model, repo)
+        await asyncio.get_event_loop().run_in_executor(deps.speak_executor, engine.switch_model, repo)
     except Exception as e:
         raise HTTPException(500, f"could not load {repo}: {e}")
     _save_setting("model_repo", engine.model_repo)
     return {"model": engine.model_repo, "model_size": _model_label(engine.model_repo), "model_loaded": engine.loaded}
 
 
-@app.post("/model/download")
-async def download_model(req: ModelRequest):
+@router.post("/model/download")
+async def download_model(req: ModelRequest, request: Request):
+    deps = request.app.state.deps
+    engine = deps.engine
     if req.path:
         raise HTTPException(400, "a local path is already on disk — use /model to switch to it directly")
     if not req.size:
@@ -262,7 +269,7 @@ async def download_model(req: ModelRequest):
     # Runs on _speak_executor too — download_model() ends by calling switch_model(),
     # which touches MLX and must run on that same thread (see comment above it).
     try:
-        await asyncio.get_event_loop().run_in_executor(_speak_executor, engine.download_model, repo)
+        await asyncio.get_event_loop().run_in_executor(deps.speak_executor, engine.download_model, repo)
     except Exception as e:
         raise HTTPException(500, f"could not download {repo}: {e}")
     _save_setting("model_repo", engine.model_repo)
@@ -288,7 +295,7 @@ class _ModelChanged(Exception):
     pass
 
 
-def _synthesize_checked(req: SpeakRequest, text: str, params: GenerationParams):
+def _synthesize_checked(engine: TTSEngine, req: SpeakRequest, text: str, params: GenerationParams):
     # Runs on _speak_executor, the same thread as switch_model, so the model
     # cannot change between this check and synthesis.
     if req.expected_model is not None and req.expected_model != engine.model_repo:
@@ -309,8 +316,10 @@ def _resolve_params(req: SpeakRequest) -> GenerationParams:
         raise _error(422, "profile_conflict", str(e))
 
 
-@app.post("/speak")
+@router.post("/speak")
 async def speak(req: SpeakRequest, request: Request):
+    deps = request.app.state.deps
+    engine = deps.engine
     # TASK-REQ4-RDQ-001 (US-REQ4-01 / AC-01..02): the English text normalizer is
     # applied only when the detected/selected language is 'en' or 'auto'; for any
     # other language the source text is passed to synthesis unchanged. The
@@ -334,14 +343,15 @@ async def speak(req: SpeakRequest, request: Request):
         except Exception:
             synth_text = req.text
 
-    gate = _speak_scheduler.background() if req.priority == "background" else _speak_scheduler.interactive()
+    scheduler = deps.scheduler
+    gate = scheduler.background() if req.priority == "background" else scheduler.interactive()
     try:
         async with gate:
             # A cancelled export may have given up while it waited its turn.
             if req.priority == "background" and await request.is_disconnected():
                 return Response(status_code=499)
             audio, sr, _identity = await asyncio.get_event_loop().run_in_executor(
-                _speak_executor, _synthesize_checked, req, synth_text, params
+                deps.speak_executor, _synthesize_checked, engine, req, synth_text, params
             )
     except _ModelChanged:
         raise HTTPException(409, "The voice model changed during export. Export again to use the new model.")
@@ -351,8 +361,9 @@ async def speak(req: SpeakRequest, request: Request):
     return Response(content=content, media_type=media_type)
 
 
-@app.get("/voices")
-def list_voices():
+@router.get("/voices")
+def list_voices(request: Request):
+    engine = request.app.state.deps.engine
     # Plain def: FastAPI runs it in a worker thread, so waiting on the engine
     # lock (held for a whole streamed section) doesn't block the event loop.
     return {"voices": [v.to_public() for v in engine.list_voices()]}
@@ -361,12 +372,15 @@ def list_voices():
 PREVIEW_TEXT = "Hello! This is a preview of your new custom voice. How does it sound?"
 
 
-@app.post("/voices")
+@router.post("/voices")
 async def create_voice(
+    request: Request,
     name: str = Form(...),
     ref_text: str = Form(...),
     audio: UploadFile = None,
 ):
+    deps = request.app.state.deps
+    engine = deps.engine
     if audio is None:
         raise HTTPException(400, "audio file required")
     if not engine.loaded:
@@ -381,7 +395,7 @@ async def create_voice(
         # ffmpeg runs without the engine lock; only the registry write takes it.
         staged = await run_in_threadpool(engine.convert_reference_audio, tmp_path)
         profile = await asyncio.get_event_loop().run_in_executor(
-            _speak_executor, engine.commit_voice, name, ref_text, staged
+            deps.speak_executor, engine.commit_voice, name, ref_text, staged
         )
     except subprocess.CalledProcessError as e:
         raise HTTPException(400, f"could not convert audio: {e.stderr.decode()[:200]}")
@@ -393,7 +407,7 @@ async def create_voice(
     # Synthesize a short preview so the UI can play it before the user commits.
     try:
         wav, sr = await asyncio.get_event_loop().run_in_executor(
-            _speak_executor, engine.synthesize, PREVIEW_TEXT, profile.id, "auto"
+            deps.speak_executor, engine.synthesize, PREVIEW_TEXT, profile.id, "auto"
         )
         preview_b64 = base64.b64encode(_wav_bytes(wav, sr)).decode()
     except Exception:
@@ -406,30 +420,32 @@ class RenameVoiceRequest(BaseModel):
     name: str
 
 
-@app.patch("/voices/{voice_id}")
-async def rename_voice(voice_id: str, req: RenameVoiceRequest):
+@router.patch("/voices/{voice_id}")
+async def rename_voice(voice_id: str, req: RenameVoiceRequest, request: Request):
+    deps = request.app.state.deps
     name = req.name.strip()
     if not name:
         raise HTTPException(400, "name must not be empty")
     profile = await asyncio.get_event_loop().run_in_executor(
-        _speak_executor, engine.rename_voice, voice_id, name
+        deps.speak_executor, deps.engine.rename_voice, voice_id, name
     )
     if profile is None:
         raise HTTPException(404, "no such voice")
     return {"voice": profile.to_public()}
 
 
-@app.delete("/voices/{voice_id}")
-async def delete_voice(voice_id: str):
+@router.delete("/voices/{voice_id}")
+async def delete_voice(voice_id: str, request: Request):
+    deps = request.app.state.deps
     deleted = await asyncio.get_event_loop().run_in_executor(
-        _speak_executor, engine.delete_voice, voice_id
+        deps.speak_executor, deps.engine.delete_voice, voice_id
     )
     if not deleted:
         raise HTTPException(404, "no such voice")
     return {"deleted": voice_id}
 
 
-@app.post("/transcribe")
+@router.post("/transcribe")
 async def transcribe(audio: UploadFile = None, language: str | None = Form(None)):
     """Transcribe an audio clip — used by Voice Studio to auto-fill the
     reference transcript instead of the user typing it by hand."""
@@ -450,3 +466,44 @@ async def transcribe(audio: UploadFile = None, language: str | None = Form(None)
         tmp_path.unlink(missing_ok=True)
 
     return {"text": text}
+
+
+def create_app(
+    *,
+    engine: TTSEngine,
+    scheduler: SpeakScheduler,
+    encoder_factory: Callable[[int], OpusWebmEncoder],
+    speak_executor: concurrent.futures.Executor,
+    capability: StreamingCapability | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Reader TTS sidecar", lifespan=lifespan)
+    app.state.deps = AppDeps(
+        engine=engine,
+        scheduler=scheduler,
+        encoder_factory=encoder_factory,
+        speak_executor=speak_executor,
+        capability=capability,
+    )
+    # The Electron renderer runs on a different origin than this sidecar
+    # (http://localhost:5173 in dev, file:// in prod), so browser fetches are
+    # cross-origin. Without CORS headers the renderer gets "Failed to fetch".
+    # CORS is a browser-side check only — it does nothing against non-browser
+    # LAN clients (e.g. a remote worker calling /speak directly), so it's not
+    # what gates network exposure here; READER_API_KEY above is.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.middleware("http")(_require_api_key)
+    app.include_router(router)
+    return app
+
+
+app = create_app(
+    engine=engine,
+    scheduler=_speak_scheduler,
+    encoder_factory=OpusWebmEncoder,
+    speak_executor=_speak_executor,
+)
