@@ -17,6 +17,8 @@ export interface PlayerState {
 export interface Player extends PlayerState {
   play: () => void
   pause: () => void
+  /** Stop and abort everything: playback, queued and in-flight synthesis. */
+  stop: () => void
   toggle: () => void
   seekTo: (chunkIndex: number) => void
   next: () => void
@@ -223,6 +225,11 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
     patch({ playing: false })
   }, [patch])
 
+  const stop = useCallback(() => {
+    discardAudio()
+    patch({ playing: false, buffering: false, chunkProgress: 0 })
+  }, [discardAudio, patch])
+
   const seekTo = useCallback(
     (i: number) => {
       const clamped = Math.max(0, Math.min(i, liveRef.current.chunks.length - 1))
@@ -262,6 +269,7 @@ export function usePlayer(chunks: string[], voiceId: string | null, language: st
     progress,
     play,
     pause,
+    stop,
     toggle: () => (state.playing ? pause() : play()),
     seekTo,
     next: () => seekTo(state.index + 1),

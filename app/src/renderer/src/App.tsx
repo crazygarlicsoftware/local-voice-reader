@@ -9,6 +9,7 @@ import {
   type DownloadProgress,
   type Voice
 } from './lib/tts'
+import { encodeIdentity, type SynthesisIdentity } from './lib/synthesisIdentity'
 import { usePlayer } from './hooks/usePlayer'
 import { useNarrationExport } from './hooks/useNarrationExport'
 import { VoiceStudio } from './components/VoiceStudio'
@@ -50,6 +51,8 @@ export default function App(): React.JSX.Element {
   const [voiceId, setVoiceId] = useState<string | null>(null)
   const [language, setLanguage] = useState('auto')
   const [modelSize, setModelSize] = useState<string | null>(null)
+  // The exact repository (or local path), part of the synthesis identity.
+  const [modelRepo, setModelRepo] = useState<string | null>(null)
   const [modelChoices, setModelChoices] = useState<string[]>([])
   const [modelSwitching, setModelSwitching] = useState(false)
   const [modelDownloaded, setModelDownloaded] = useState(true)
@@ -75,6 +78,28 @@ export default function App(): React.JSX.Element {
   const synthesisTexts = useMemo(() => sections.map((s) => s.synthesisText), [sections])
   const player = usePlayer(synthesisTexts, voiceId, language)
   const narration = useNarrationExport()
+
+  const voiceRevision = voices.find((v) => v.id === voiceId)?.revision ?? null
+  const identity = useMemo<SynthesisIdentity | null>(
+    () =>
+      modelRepo && voiceId && voiceRevision
+        ? {
+            language,
+            modelRepository: modelRepo,
+            profileId: 'consistent-v1',
+            voiceId,
+            voiceRevision
+          }
+        : null,
+    [language, modelRepo, voiceId, voiceRevision]
+  )
+  // Any identity change (including a model switched outside this window, seen by the
+  // health poll) stops reading and drops its audio.
+  const identityKey = identity ? encodeIdentity(identity) : null
+  const stopPlayer = player.stop
+  useEffect(() => {
+    stopPlayer()
+  }, [identityKey, stopPlayer])
   const activeChunkRef = useRef<HTMLSpanElement | null>(null)
 
   const refreshVoices = useCallback(async () => {
@@ -99,6 +124,7 @@ export default function App(): React.JSX.Element {
           const h = await health()
           setModelChoices(h.model_choices)
           setModelSize(h.model_size)
+          setModelRepo(h.model)
           setModelDownloaded(h.model_downloaded)
           setModelError(h.model_error)
           setDownloadProgress(h.download_progress)
@@ -128,10 +154,15 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  // Abort reading first, so no audio from the old model plays (or gets cached) after
+  // the switch; then adopt the server's answer at once rather than waiting for a poll.
   const changeModel = async (size: string): Promise<void> => {
+    player.stop()
     setModelSwitching(true)
     try {
-      await setModel(size)
+      const result = await setModel(size)
+      setModelRepo(result.model)
+      setModelSize(result.model_size)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       setModelSwitching(false)
@@ -146,9 +177,12 @@ export default function App(): React.JSX.Element {
   const browseForModel = async (): Promise<void> => {
     const path = await window.api.pickModelFolder()
     if (!path) return
+    player.stop()
     setModelSwitching(true)
     try {
-      await setModelPath(path)
+      const result = await setModelPath(path)
+      setModelRepo(result.model)
+      setModelSize(result.model_size)
     } catch (e) {
       window.alert(`Could not load model from ${path}: ${e instanceof Error ? e.message : e}`)
     } finally {
