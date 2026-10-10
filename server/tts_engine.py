@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from synthesis_identity import SynthesisIdentity
+
 MODEL_CHOICES = {
     "0.6B": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit",
     "1.7B": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
@@ -99,9 +101,23 @@ def resolve_profile(profile_id: str | None, temperature: float | None) -> Genera
 
 
 @dataclass(frozen=True)
+class ExpectedIdentity:
+    """What the caller believes the model and voice are; checked under the engine lock."""
+
+    model_repository: str
+    voice_revision: str | None  # None only for legacy expected_model-only callers
+
+
+class IdentityMismatch(Exception):
+    def __init__(self, what: str):  # "model" | "voice"
+        super().__init__(what)
+        self.what = what
+
+
+@dataclass(frozen=True)
 class StreamStart:
     sample_rate: int
-    identity: "SynthesisIdentity | None" = None  # filled in from Step 6
+    identity: SynthesisIdentity | None = None  # filled in from Step 6
 
 
 def is_local_model_path(model_repo: str) -> bool:
@@ -417,6 +433,11 @@ class TTSEngine:
             _atomic_write_json(meta_path, meta)
             return self._get_voice_locked(voice_id)
 
+    def voice_exists_unlocked(self, voice_id: str) -> bool:
+        """Lock-free hint for a quick 404 from async code. Never authoritative: the
+        voice is looked up again under the lock right before generation."""
+        return (self.voices_dir / voice_id / "meta.json").is_file()
+
     def delete_voice(self, voice_id: str) -> bool:
         with self._lock:
             vdir = self.voices_dir / voice_id
@@ -455,8 +476,9 @@ class TTSEngine:
     ) -> tuple[np.ndarray, int, "SynthesisIdentity | None"]:
         """Generate one complete section. Returns (float32 audio, sample_rate, identity).
 
-        identity is None until Step 5b adds the executor-side identity check (which
-        will use `expected`).
+        Must run on _speak_executor. Raises IdentityMismatch before generating if the
+        model or voice no longer matches `expected`. identity is None for legacy
+        (profile-less) requests, which carry no identity header.
         """
         if self._model is None:
             raise RuntimeError("model not loaded")
@@ -467,6 +489,7 @@ class TTSEngine:
             voice = self._get_voice_locked(voice_id)
             if voice is None:
                 raise KeyError(f"unknown voice: {voice_id}")
+            identity = self._check_identity_locked(voice, language, params, expected)
             segments = list(
                 self._model.generate(
                     text=text,
@@ -497,7 +520,31 @@ class TTSEngine:
         time.sleep(0.1)  # allow MPS scheduler to flush pending operations
         self._release_mlx_memory()
 
-        return audio, sr, None
+        return audio, sr, identity
+
+    def _check_identity_locked(
+        self,
+        voice: VoiceProfile,
+        language: str,
+        params: GenerationParams,
+        expected: ExpectedIdentity | None,
+    ) -> SynthesisIdentity | None:
+        """The real model/voice identity check. Caller holds self._lock, on the same
+        thread as switch_model, so nothing can change between this and generation."""
+        if expected is not None:
+            if expected.model_repository != self.model_repo:
+                raise IdentityMismatch("model")
+            if expected.voice_revision is not None and expected.voice_revision != voice.revision:
+                raise IdentityMismatch("voice")
+        if params.profile_id is None:
+            return None  # legacy responses carry no identity header
+        return SynthesisIdentity(
+            language=language,
+            model_repository=self.model_repo,
+            profile_id=params.profile_id,
+            voice_id=voice.id,
+            voice_revision=voice.revision,
+        )
 
     def stream_synthesize(self, text, voice_id, language, params, sink, stop, on_started,
                           *, expected=None) -> None:

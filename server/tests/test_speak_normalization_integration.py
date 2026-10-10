@@ -37,6 +37,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main.engine, "load", lambda: None)
     # Synthesize is patched per-test; pre-set a benign stub so loaded-check works.
     monkeypatch.setattr(main.engine, "_model", object())  # engine.loaded -> True
+    monkeypatch.setattr(main.engine, "voice_exists_unlocked", lambda voice_id: True)
     with TestClient(main.app) as c:
         yield c
 

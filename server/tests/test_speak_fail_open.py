@@ -36,6 +36,7 @@ def _capture_synthesize(captured: dict):
 def client(monkeypatch):
     monkeypatch.setattr(main.engine, "load", lambda: None)
     monkeypatch.setattr(main.engine, "_model", object())  # engine.loaded -> True
+    monkeypatch.setattr(main.engine, "voice_exists_unlocked", lambda voice_id: True)
     with TestClient(main.app) as c:
         yield c
 

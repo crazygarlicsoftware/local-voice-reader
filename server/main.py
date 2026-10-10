@@ -44,10 +44,14 @@ from speak_scheduler import SpeakScheduler
 from stt_engine import DEFAULT_MODEL as STT_MODEL
 from stt_engine import STTEngine
 from streaming_audio import OpusWebmEncoder, StreamingCapability
+from synthesis_identity import IDENTITY_HEADER, encode_identity
 from tts_engine import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
+    SUPPORTED_LANGS,
+    ExpectedIdentity,
     GenerationParams,
+    IdentityMismatch,
     ProfileConflict,
     TTSEngine,
     UnknownProfile,
@@ -289,48 +293,77 @@ class SpeakRequest(BaseModel):
     priority: Literal["interactive", "background"] = "interactive"
     # Export sends the model it started with, so one file never mixes two models.
     expected_model: str | None = None
+    # Required (with expected_model) whenever `profile` is set.
+    expected_voice_revision: str | None = None
 
 
-class _ModelChanged(Exception):
-    pass
-
-
-def _synthesize_checked(engine: TTSEngine, req: SpeakRequest, text: str, params: GenerationParams):
-    # Runs on _speak_executor, the same thread as switch_model, so the model
-    # cannot change between this check and synthesis.
-    if req.expected_model is not None and req.expected_model != engine.model_repo:
-        raise _ModelChanged
-    return engine.synthesize_request(text, req.voice_id, req.language, params)
+@dataclass(frozen=True)
+class PreparedSpeak:
+    synth_text: str  # normalized text for the model (display text is never touched)
+    voice_id: str
+    language: str  # the exact language passed to the model
+    params: GenerationParams
+    expected: ExpectedIdentity | None
+    priority: str
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status, {"code": code, "message": message})
 
 
-def _resolve_params(req: SpeakRequest) -> GenerationParams:
+def prepare_speak_request(req, deps: AppDeps, *, streaming: bool) -> PreparedSpeak:
+    """Validation and text preparation shared by /speak and /speak/stream.
+
+    Runs on the event loop, so it never takes the engine lock (golden rule 2). It is
+    not where model/voice identity is enforced: the engine re-checks both under the
+    lock, right before generating.
+    """
+    engine = deps.engine
+    if not engine.loaded:
+        raise HTTPException(503, "model still loading")
+    if not req.text.strip():
+        raise HTTPException(400, "empty text")
+
+    if streaming and req.profile is None:
+        raise _error(422, "missing_profile", "streaming requires a narration profile")
     try:
-        return resolve_profile(req.profile, req.temperature)
+        params = resolve_profile(req.profile, req.temperature)
     except UnknownProfile:
         raise _error(422, "unknown_profile", f"unknown narration profile: {req.profile!r}")
     except ProfileConflict as e:
         raise _error(422, "profile_conflict", str(e))
 
+    pinned = streaming or req.profile is not None
+    if pinned and (req.expected_model is None or req.expected_voice_revision is None):
+        raise _error(
+            422, "missing_expected_identity",
+            "profile requests must send expected_model and expected_voice_revision",
+        )
+    if req.expected_voice_revision is not None and req.expected_model is None:
+        raise _error(
+            422, "missing_expected_identity", "expected_voice_revision requires expected_model"
+        )
+    expected = None
+    if req.expected_model is not None:
+        expected = ExpectedIdentity(req.expected_model, req.expected_voice_revision)
 
-@router.post("/speak")
-async def speak(req: SpeakRequest, request: Request):
-    deps = request.app.state.deps
-    engine = deps.engine
+    language = req.language
+    if language not in SUPPORTED_LANGS:
+        if pinned:
+            raise _error(422, "unsupported_language", f"unsupported language: {req.language!r}")
+        language = "auto"  # legacy: today's quiet fallback
+
+    if not engine.voice_exists_unlocked(req.voice_id):
+        raise HTTPException(404, f"'unknown voice: {req.voice_id}'")
+
     # TASK-REQ4-RDQ-001 (US-REQ4-01 / AC-01..02): the English text normalizer is
     # applied only when the detected/selected language is 'en' or 'auto'; for any
     # other language the source text is passed to synthesis unchanged. The
     # displayed text (req.text) is never modified — only the text handed to the
     # synthesizer may be normalized (TASK-REQ6-RDQ-001 / US-REQ6-01 / AC-01).
-    if not engine.loaded:
-        raise HTTPException(503, "model still loading")
-    if not req.text.strip():
-        raise HTTPException(400, "empty text")
-    params = _resolve_params(req)
-
+    # The gate reads the requested language, so a legacy unsupported language
+    # still skips normalization even though the model gets "auto".
+    #
     # TASK-NFRREL-RDQ-001 (NFR-REL-001 / DEC-OQ-001): fail-open wrapper. The
     # normalize() call is wrapped so that on ANY exception it falls back to the
     # original, un-normalized text and synthesis always proceeds. The normalizer
@@ -343,22 +376,54 @@ async def speak(req: SpeakRequest, request: Request):
         except Exception:
             synth_text = req.text
 
+    return PreparedSpeak(
+        synth_text=synth_text,
+        voice_id=req.voice_id,
+        language=language,
+        params=params,
+        expected=expected,
+        priority=req.priority,
+    )
+
+
+def _identity_changed(e: IdentityMismatch) -> HTTPException:
+    if e.what == "model":
+        message = "The voice model changed during export. Export again to use the new model."
+    else:
+        message = "The voice changed since this request was made. Try again to use the current voice."
+    return _error(409, "identity_changed", message)
+
+
+@router.post("/speak")
+async def speak(req: SpeakRequest, request: Request):
+    deps = request.app.state.deps
+    prepared = prepare_speak_request(req, deps, streaming=False)
+
     scheduler = deps.scheduler
-    gate = scheduler.background() if req.priority == "background" else scheduler.interactive()
+    gate = scheduler.background() if prepared.priority == "background" else scheduler.interactive()
     try:
         async with gate:
             # A cancelled export may have given up while it waited its turn.
-            if req.priority == "background" and await request.is_disconnected():
+            if prepared.priority == "background" and await request.is_disconnected():
                 return Response(status_code=499)
-            audio, sr, _identity = await asyncio.get_event_loop().run_in_executor(
-                deps.speak_executor, _synthesize_checked, engine, req, synth_text, params
+            # The engine checks the expected model/voice under its lock on this
+            # thread, the same one switch_model runs on, right before generating.
+            audio, sr, identity = await asyncio.get_event_loop().run_in_executor(
+                deps.speak_executor,
+                deps.engine.synthesize_request,
+                prepared.synth_text,
+                prepared.voice_id,
+                prepared.language,
+                prepared.params,
+                prepared.expected,
             )
-    except _ModelChanged:
-        raise HTTPException(409, "The voice model changed during export. Export again to use the new model.")
+    except IdentityMismatch as e:
+        raise _identity_changed(e)
     except KeyError as e:
         raise HTTPException(404, str(e))
     content, media_type = _encoded_bytes(audio, sr, req.format)
-    return Response(content=content, media_type=media_type)
+    headers = {IDENTITY_HEADER: encode_identity(identity)} if identity is not None else None
+    return Response(content=content, media_type=media_type, headers=headers)
 
 
 @router.get("/voices")
@@ -495,6 +560,8 @@ def create_app(
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        # Without this the renderer can't read the identity header cross-origin.
+        expose_headers=[IDENTITY_HEADER],
     )
     app.middleware("http")(_require_api_key)
     app.include_router(router)

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -16,13 +18,21 @@ from speak_scheduler import SpeakScheduler
 def synth_log(monkeypatch):
     log: list[str] = []
 
-    def fake_synthesize_request(text, voice_id, language, params, expected=None):
-        time.sleep(0.1)
-        log.append(text)
-        return (np.zeros(64, dtype=np.float32), 22050, None)
+    # Faked at the model, not at synthesize_request, so the engine's own
+    # under-the-lock expected-model check (Step 5b) still runs.
+    class FakeModel:
+        def generate(self, *, text, **kwargs):
+            time.sleep(0.1)
+            log.append(text)
+            return [SimpleNamespace(audio=np.zeros(64, dtype=np.float32), sample_rate=22050)]
 
-    monkeypatch.setattr(main.engine, "_model", object())  # engine.loaded -> True
-    monkeypatch.setattr(main.engine, "synthesize_request", fake_synthesize_request)
+    vdir = main.engine.voices_dir / "v"
+    vdir.mkdir()
+    (vdir / "meta.json").write_text(json.dumps(
+        {"id": "v", "name": "V", "ref_text": "hi", "created": 1.0, "revision": "r1"}
+    ))
+    monkeypatch.setattr(main.engine, "_model", FakeModel())  # engine.loaded -> True
+    monkeypatch.setattr(main.engine, "_release_mlx_memory", lambda: None)
     monkeypatch.setattr(main, "_normalizer", type("N", (), {"normalize": staticmethod(lambda t: t)}))
     monkeypatch.setattr(main, "_speak_scheduler", SpeakScheduler(holdoff=0.3))
     monkeypatch.setattr(main.app.state.deps, "scheduler", main._speak_scheduler)

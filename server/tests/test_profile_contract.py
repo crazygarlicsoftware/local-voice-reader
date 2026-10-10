@@ -112,7 +112,8 @@ def test_speak_with_profile_passes_every_profile_value(engine, monkeypatch):
         return real(text, voice_id, language, params, expected)
 
     monkeypatch.setattr(engine, "synthesize_request", spy)
-    resp = _speak(profile="consistent-v1")
+    resp = _speak(profile="consistent-v1", expected_model=engine.model_repo,
+                  expected_voice_revision="r1")
     assert resp.status_code == 200, resp.text
     (call,) = engine._model.calls
     assert call["temperature"] == 0.6
