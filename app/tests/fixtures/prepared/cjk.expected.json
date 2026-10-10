@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "languageKey": "ja",
+  "sections": [
+    {
+      "id": "v1:0:0:703f155d",
+      "kind": "paragraph",
+      "displayText": "今天是晴れ。明日は雨？",
+      "synthesisText": "今天是晴れ。明日は雨？",
+      "weight": 11,
+      "pauseAfterMs": 0
+    }
+  ]
+}

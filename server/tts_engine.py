@@ -47,6 +47,40 @@ TARGET_DBFS = -20.0
 FADE_SECONDS = 0.01
 
 
+@dataclass(frozen=True)
+class GenerationParams:
+    temperature: float
+    # None means "don't pass it; use the library default". The legacy path relies on this.
+    top_k: int | None = None
+    top_p: float | None = None
+    repetition_penalty: float | None = None
+    streaming_interval: float | None = None
+    profile_id: str | None = None
+
+    def model_kwargs(self) -> dict:
+        kwargs = {"temperature": self.temperature}
+        for name in ("top_k", "top_p", "repetition_penalty"):
+            value = getattr(self, name)
+            if value is not None:
+                kwargs[name] = value
+        return kwargs
+
+
+# Frozen after release: changing a value means adding "consistent-v2", never editing v1.
+NARRATION_PROFILES: dict[str, GenerationParams] = {
+    "consistent-v1": GenerationParams(
+        temperature=0.6, top_k=50, top_p=1.0, repetition_penalty=1.5,
+        streaming_interval=0.64, profile_id="consistent-v1",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class StreamStart:
+    sample_rate: int
+    identity: "SynthesisIdentity | None" = None  # filled in from Step 6
+
+
 def is_local_model_path(model_repo: str) -> bool:
     """Mirrors mlx_audio's own local-path-vs-hub-repo heuristic (mlx_audio.utils
     ._is_local_path), so this agrees with what load_model() will actually do
@@ -236,6 +270,10 @@ class TTSEngine:
     # -- voice library -------------------------------------------------------
 
     def list_voices(self) -> list[VoiceProfile]:
+        with self._lock:
+            return self._list_voices_locked()
+
+    def _list_voices_locked(self) -> list[VoiceProfile]:
         profiles = []
         for meta_path in sorted(self.voices_dir.glob("*/meta.json")):
             try:
@@ -254,7 +292,11 @@ class TTSEngine:
         return profiles
 
     def get_voice(self, voice_id: str) -> VoiceProfile | None:
-        for p in self.list_voices():
+        with self._lock:
+            return self._get_voice_locked(voice_id)
+
+    def _get_voice_locked(self, voice_id: str) -> VoiceProfile | None:
+        for p in self._list_voices_locked():
             if p.id == voice_id:
                 return p
         return None
@@ -287,6 +329,16 @@ class TTSEngine:
         }
         (vdir / "meta.json").write_text(json.dumps(meta, indent=2))
         return VoiceProfile(ref_wav=ref_wav, **meta)
+
+    def rename_voice(self, voice_id: str, name: str) -> VoiceProfile | None:
+        """Change a voice's display name; its id (and directory) stay the same."""
+        meta_path = self.voices_dir / voice_id / "meta.json"
+        if not meta_path.exists():
+            return None
+        meta = json.loads(meta_path.read_text())
+        meta["name"] = name
+        meta_path.write_text(json.dumps(meta, indent=2))
+        return self.get_voice(voice_id)
 
     def delete_voice(self, voice_id: str) -> bool:
         vdir = self.voices_dir / voice_id
@@ -325,15 +377,15 @@ class TTSEngine:
                     temperature=temperature,
                 )
             )
-        if not segments:
-            raise RuntimeError("model produced no audio")
-        sr = segments[0].sample_rate
+            if not segments:
+                raise RuntimeError("model produced no audio")
+            sr = segments[0].sample_rate
 
-        # Copy all numpy arrays to CPU memory while still holding the lock.
-        # This is critical — without it, intermediate MLX tensors pile up in GPU/executor
-        # memory because MPS doesn't release them immediately after generation completes.
-        cpu_audio = [np.asarray(s.audio) for s in segments]
-        del segments  # free MLX tensor references while lock still held
+            # Copy all numpy arrays to CPU memory while still holding the lock.
+            # This is critical — without it, intermediate MLX tensors pile up in GPU/executor
+            # memory because MPS doesn't release them immediately after generation completes.
+            cpu_audio = [np.array(s.audio, dtype=np.float32, copy=True) for s in segments]
+            del segments  # free MLX tensor references while lock still held
 
         audio = np.concatenate(cpu_audio).astype(np.float32)
         audio = _normalize_loudness(audio, TARGET_DBFS)
@@ -353,3 +405,49 @@ class TTSEngine:
         mx.clear_cache()
 
         return audio, sr
+
+    def stream_synthesize(self, text, voice_id, language, params, sink, stop, on_started,
+                          *, expected=None) -> None:
+        """Stream one section. MUST run on _speak_executor (golden rule 1).
+
+        sink.put(pcm) -> bool hands a packet to the event loop and returns False once the
+        stream was stopped. stop is a threading.Event. on_started(StreamStart) is called
+        exactly once, before the first packet.
+        """
+        if self._model is None:
+            raise RuntimeError("model not loaded")
+        with self._lock:  # held for the whole stream (Design §5.4)
+            if stop.is_set():
+                return  # cancelled while queued behind another stream: skip prefill entirely
+            voice = self._get_voice_locked(voice_id)
+            if voice is None:
+                raise KeyError(f"unknown voice: {voice_id}")
+            # Step 6 adds the expected-identity check here, still under the lock.
+            gen = self._model.generate(
+                text=text, lang_code=language,
+                ref_audio=str(voice.ref_wav), ref_text=voice.ref_text,
+                stream=True, streaming_interval=params.streaming_interval,
+                **params.model_kwargs(),
+            )
+            try:
+                on_started(StreamStart(sample_rate=self._model.sample_rate))
+                for result in gen:
+                    if stop.is_set():
+                        break
+                    # (Codex note) copy into CPU-owned memory while the lock is held
+                    pcm = np.array(result.audio, dtype=np.float32, copy=True)
+                    del result
+                    if not sink.put(pcm):
+                        break
+            finally:
+                gen.close()  # no-op if finished; runs the library's cleanup if we stopped early
+                decoder = getattr(getattr(self._model, "speech_tokenizer", None), "decoder", None)
+                if decoder is not None and hasattr(decoder, "reset_streaming_state"):
+                    decoder.reset_streaming_state()  # the library skips this on early close
+                self._release_mlx_memory()
+
+    def _release_mlx_memory(self) -> None:
+        import gc
+        import mlx.core as mx
+        gc.collect()
+        mx.clear_cache()

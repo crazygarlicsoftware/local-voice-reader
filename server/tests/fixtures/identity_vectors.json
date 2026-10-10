@@ -1,0 +1,37 @@
+[
+  {
+    "name": "unicode model path with spaces and em dash",
+    "identity": {
+      "language": "en",
+      "modelRepository": "/Volumes/Mödel Ünï/Qwen 3 — 声",
+      "profileId": "consistent-v1",
+      "voiceId": "voice-abc",
+      "voiceRevision": "deadbeef"
+    },
+    "header": "eyJsYW5ndWFnZSI6ImVuIiwibW9kZWxSZXBvc2l0b3J5IjoiL1ZvbHVtZXMvTcO2ZGVsIMOcbsOvL1F3ZW4gMyDigJQg5aOwIiwicHJvZmlsZUlkIjoiY29uc2lzdGVudC12MSIsInNjaGVtYVZlcnNpb24iOjEsInZvaWNlSWQiOiJ2b2ljZS1hYmMiLCJ2b2ljZVJldmlzaW9uIjoiZGVhZGJlZWYifQ"
+  },
+  {
+    "name": "empty header",
+    "header": ""
+  },
+  {
+    "name": "duplicate joined with comma-space",
+    "header": "a, b"
+  },
+  {
+    "name": "invalid base64",
+    "header": "!!!"
+  },
+  {
+    "name": "reordered keys valid base64",
+    "header": "eyJ2b2ljZVJldmlzaW9uIjoiciIsInZvaWNlSWQiOiJ2Iiwic2NoZW1hVmVyc2lvbiI6MSwicHJvZmlsZUlkIjoicCIsIm1vZGVsUmVwb3NpdG9yeSI6Ii94L3kiLCJsYW5ndWFnZSI6ImVuIn0"
+  },
+  {
+    "name": "extra key",
+    "header": "eyJsYW5ndWFnZSI6ImVuIiwibW9kZWxSZXBvc2l0b3J5IjoiL3gveSIsInByb2ZpbGVJZCI6InAiLCJzY2hlbWFWZXJzaW9uIjoxLCJ2b2ljZUlkIjoidiIsInZvaWNlUmV2aXNpb24iOiJyIiwiZXh0cmEiOiJ4In0"
+  },
+  {
+    "name": "schemaVersion 2",
+    "header": "eyJsYW5ndWFnZSI6ImVuIiwibW9kZWxSZXBvc2l0b3J5IjoiL3gveSIsInByb2ZpbGVJZCI6InAiLCJzY2hlbWFWZXJzaW9uIjoyLCJ2b2ljZUlkIjoidiIsInZvaWNlUmV2aXNpb24iOiJyIn0"
+  }
+]

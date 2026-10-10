@@ -13,6 +13,16 @@ import { usePlayer } from './hooks/usePlayer'
 import { useNarrationExport } from './hooks/useNarrationExport'
 import { VoiceStudio } from './components/VoiceStudio'
 import { Transport } from './components/Transport'
+import { ExportTray } from './components/ExportTray'
+import { Library } from './components/Library'
+import {
+  MAX_STORED_TEXT,
+  loadRecents,
+  saveRecents,
+  titleFromText,
+  withRecent,
+  type RecentDoc
+} from './lib/recents'
 
 type View = 'reader' | 'voices'
 
@@ -40,6 +50,16 @@ export default function App(): React.JSX.Element {
   const [draft, setDraft] = useState('')
   const [docName, setDocName] = useState<string | null>(null)
   const [chunks, setChunks] = useState<string[]>([])
+  const [docId, setDocId] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const [recents, setRecents] = useState<RecentDoc[]>(loadRecents)
+  const [libraryCollapsed, setLibraryCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('reader.libraryCollapsed') === '1'
+    } catch {
+      return false
+    }
+  })
 
   const player = usePlayer(chunks, voiceId, language)
   const narration = useNarrationExport()
@@ -128,25 +148,70 @@ export default function App(): React.JSX.Element {
     activeChunkRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [player.index])
 
+  const updateRecents = (fn: (docs: RecentDoc[]) => RecentDoc[]): void => {
+    setRecents((cur) => {
+      const next = fn(cur)
+      saveRecents(next)
+      return next
+    })
+  }
+
+  const showDocument = (id: string, name: string, content: string, markdown: boolean): void => {
+    setComposing(false)
+    if (id === docId) return // already open; keep the reading position
+    setChunks(chunkText(content, markdown))
+    setDocName(name)
+    setDocId(id)
+  }
+
   const loadDraft = (): void => {
     const looksLikeMarkdown = /(^|\n)#{1,6}\s|\*\*|\[.+\]\(.+\)|```/.test(draft)
-    setChunks(chunkText(draft, looksLikeMarkdown))
-    setDocName('pasted text')
+    const id = `paste:${Date.now()}`
+    const name = titleFromText(draft)
+    showDocument(id, name, draft, looksLikeMarkdown)
+    if (draft.length <= MAX_STORED_TEXT) {
+      updateRecents((docs) => withRecent(docs, { id, name, text: draft, openedAt: Date.now() }))
+    }
+    setDraft('')
   }
 
   const openFile = async (): Promise<void> => {
     const file = await window.api.openFile()
     if (!file) return
-    const isMd = /\.(md|markdown)$/i.test(file.path)
-    setDraft(file.content)
-    setChunks(chunkText(file.content, isMd))
-    setDocName(file.path.split('/').pop() ?? file.path)
+    const name = file.path.split('/').pop() ?? file.path
+    showDocument(file.path, name, file.content, /\.(md|markdown)$/i.test(file.path))
+    updateRecents((docs) =>
+      withRecent(docs, { id: file.path, name, path: file.path, openedAt: Date.now() })
+    )
   }
 
-  const resetDoc = (): void => {
-    setChunks([])
-    setDocName(null)
-    setDraft('')
+  const openRecent = async (doc: RecentDoc): Promise<void> => {
+    let content = doc.text ?? ''
+    if (doc.path) {
+      try {
+        content = (await window.api.readFile(doc.path)).content
+      } catch {
+        window.alert(`Couldn't open ${doc.path}. It may have been moved or deleted.`)
+        updateRecents((docs) => docs.filter((d) => d.id !== doc.id))
+        return
+      }
+    }
+    const markdown = doc.path
+      ? /\.(md|markdown)$/i.test(doc.path)
+      : /(^|\n)#{1,6}\s|\*\*|\[.+\]\(.+\)|```/.test(content)
+    showDocument(doc.id, doc.name, content, markdown)
+    updateRecents((docs) => withRecent(docs, { ...doc, openedAt: Date.now() }))
+  }
+
+  const toggleLibrary = (): void => {
+    setLibraryCollapsed((cur) => {
+      try {
+        localStorage.setItem('reader.libraryCollapsed', cur ? '0' : '1')
+      } catch {
+        /* storage unavailable */
+      }
+      return !cur
+    })
   }
 
   // Queues the export and returns at once; reading continues and takes priority.
@@ -161,9 +226,20 @@ export default function App(): React.JSX.Element {
     })
   }
 
-  // Space toggles playback; arrows skip chunks (unless typing).
+  // Space toggles playback; arrows skip chunks (unless typing). ⌘N / ⌘O start or open a document.
+  const openFileRef = useRef(openFile)
+  useEffect(() => {
+    openFileRef.current = openFile
+  })
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'o' || e.key === 'n')) {
+        e.preventDefault()
+        setView('reader')
+        if (e.key === 'o') void openFileRef.current()
+        else setComposing(true)
+        return
+      }
       if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) return
       if (e.code === 'Space' && chunks.length) {
         e.preventDefault()
@@ -213,10 +289,7 @@ export default function App(): React.JSX.Element {
           <button className={view === 'reader' ? 'active' : ''} onClick={() => setView('reader')}>
             Reader
           </button>
-          <button
-            className={view === 'voices' ? 'active' : ''}
-            onClick={() => setView('voices')}
-          >
+          <button className={view === 'voices' ? 'active' : ''} onClick={() => setView('voices')}>
             Voices
           </button>
         </nav>
@@ -244,9 +317,7 @@ export default function App(): React.JSX.Element {
             value={modelSize ?? ''}
             onChange={(e) => changeModel(e.target.value)}
             disabled={!modelChoices.length || modelSwitching || narration.active}
-            title={
-              narration.active ? 'Model is locked until exports finish' : 'TTS model size'
-            }
+            title={narration.active ? 'Model is locked until exports finish' : 'TTS model size'}
           >
             {modelSize && !modelChoices.includes(modelSize) && (
               <option value={modelSize}>{modelSize} (custom)</option>
@@ -298,100 +369,71 @@ export default function App(): React.JSX.Element {
         </div>
       )}
 
-      {(narration.jobs.length > 0 || narration.enqueueError) && (
-        <section className="export-tray" aria-label="M4A exports">
-          {narration.enqueueError && (
-            <div className="export-job export-error" role="alert">
-              <span className="export-message">{narration.enqueueError}</span>
-              <button onClick={narration.clearEnqueueError} title="Dismiss">
-                ✕
-              </button>
-            </div>
-          )}
-          {narration.jobs.map((job) => (
-            <div
-              key={job.id}
-              className={`export-job ${job.status === 'error' ? 'export-error' : ''}`}
-              role="status"
-            >
-              <span className="export-name">{job.documentName}</span>
-              <span className="export-message">
-                {job.status === 'queued'
-                  ? 'Waiting to export…'
-                  : job.status === 'running'
-                    ? !job.progress
-                      ? 'Starting export…'
-                      : job.progress.phase === 'encoding'
-                        ? 'Saving M4A…'
-                        : `Generating ${job.progress.completed} / ${job.progress.total} sections`
-                    : job.status === 'saved'
-                      ? `Saved to ${job.destination}`
-                      : job.status === 'error'
-                        ? job.message
-                        : 'Export cancelled.'}
-              </span>
-              {job.status === 'running' && job.progress && (
-                <progress
-                  max={job.progress.total}
-                  value={job.progress.completed}
-                  aria-label={`Export progress for ${job.documentName}`}
-                />
-              )}
-              {job.status === 'queued' || job.status === 'running' ? (
-                <button onClick={() => narration.cancel(job.id)}>Cancel</button>
-              ) : (
-                <button onClick={() => narration.dismiss(job.id)} title="Dismiss">
-                  ✕
-                </button>
-              )}
-            </div>
-          ))}
-        </section>
-      )}
+      <ExportTray narration={narration} />
 
       {view === 'voices' ? (
         <VoiceStudio voices={voices} onChanged={refreshVoices} serverReady={serverReady} />
-      ) : chunks.length === 0 ? (
-        <main className="input-view">
-          <textarea
-            placeholder="Paste text or markdown here…"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-          />
-          <div className="input-actions">
-            <button className="primary" onClick={loadDraft} disabled={!draft.trim()}>
-              Read this
-            </button>
-            <button onClick={openFile}>Open .md / .txt…</button>
-          </div>
-        </main>
       ) : (
-        <main className="doc-view">
-          <div className="doc-header">
-            <span className="doc-name">{docName}</span>
-            <span className="doc-meta">{chunks.length} chunks</span>
-            <button
-              className="export-button"
-              onClick={exportDocument}
-              disabled={!serverReady || !voiceId || modelSwitching}
-              title="Save the entire document with the selected voice, language, and playback speed"
-            >
-              Export M4A…
-            </button>
-          </div>
-          <article className="doc-text">
-            {chunks.map((c, i) => (
-              <span
-                key={i}
-                ref={i === player.index ? activeChunkRef : undefined}
-                className={`chunk ${i === player.index ? 'current' : ''} ${i < player.index ? 'done' : ''}`}
-                onClick={() => player.seekTo(i)}
-              >
-                {c}{' '}
-              </span>
-            ))}
-          </article>
-        </main>
+        <div className="reader-layout">
+          <Library
+            docs={recents}
+            activeId={docId}
+            composing={composing || chunks.length === 0}
+            collapsed={libraryCollapsed}
+            onToggleCollapsed={toggleLibrary}
+            onNew={() => setComposing(true)}
+            onOpenFile={openFile}
+            onSelect={openRecent}
+            onRemove={(doc) => updateRecents((docs) => docs.filter((d) => d.id !== doc.id))}
+          />
+          {composing || chunks.length === 0 ? (
+            <main className="input-view">
+              <textarea
+                placeholder="Paste text or markdown here…"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <div className="input-actions">
+                <button className="primary" onClick={loadDraft} disabled={!draft.trim()}>
+                  Read this
+                </button>
+                <button onClick={openFile}>Open .md / .txt…</button>
+                {chunks.length > 0 && (
+                  <button className="link back" onClick={() => setComposing(false)}>
+                    Back to {docName}
+                  </button>
+                )}
+              </div>
+            </main>
+          ) : (
+            <main className="doc-view">
+              <div className="doc-header">
+                <span className="doc-name">{docName}</span>
+                <span className="doc-meta">{chunks.length} chunks</span>
+                <button
+                  className="export-button"
+                  onClick={exportDocument}
+                  disabled={!serverReady || !voiceId || modelSwitching}
+                  title="Save the entire document with the selected voice, language, and playback speed"
+                >
+                  Export M4A…
+                </button>
+              </div>
+              <article className="doc-text">
+                {chunks.map((c, i) => (
+                  <span
+                    key={i}
+                    ref={i === player.index ? activeChunkRef : undefined}
+                    className={`chunk ${i === player.index ? 'current' : ''} ${i < player.index ? 'done' : ''}`}
+                    onClick={() => player.seekTo(i)}
+                  >
+                    {c}{' '}
+                  </span>
+                ))}
+              </article>
+            </main>
+          )}
+        </div>
       )}
 
       {view === 'reader' && chunks.length > 0 && (
@@ -399,7 +441,6 @@ export default function App(): React.JSX.Element {
           player={player}
           chunkCount={chunks.length}
           disabled={!serverReady || !voiceId || modelSwitching}
-          onReset={resetDoc}
         />
       )}
     </div>

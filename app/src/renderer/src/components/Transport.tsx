@@ -6,13 +6,11 @@ const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 export function Transport({
   player,
   chunkCount,
-  disabled,
-  onReset
+  disabled
 }: {
   player: Player
   chunkCount: number
   disabled: boolean
-  onReset: () => void
 }): React.JSX.Element {
   // While dragging, show the pointer's position immediately but only call
   // seekTo (which triggers a synth fetch) once on release — calling it on
@@ -76,9 +74,6 @@ export function Transport({
             {player.index + 1} / {chunkCount}
             {player.buffering && <em> generating…</em>}
           </span>
-          <button className="skip" onClick={onReset} title="Clear this document and start over">
-            ✕
-          </button>
         </div>
         <div className="transport-right">
           <label>

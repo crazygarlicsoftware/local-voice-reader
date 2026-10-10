@@ -206,22 +206,56 @@ button.link:hover {
 .export-button {
   margin-left: auto;
 }
-/* Always visible under the top bar, so exports stay in view after the article closes. */
+/* Always visible under the top bar, so exports stay in view after the article closes.
+   Collapsed to one summary line; the full list opens on demand and scrolls. */
 .export-tray {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 6px 16px;
+  padding: 5px 16px;
   background: var(--accent-soft);
   border-bottom: 1px solid var(--border);
   font-size: 13px;
-  max-height: 30vh;
+}
+.export-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.export-summary-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.export-counts {
+  color: var(--text-dim);
+}
+.export-counts .has-error {
+  color: var(--err);
+}
+.export-toggle {
+  background: none;
+  border: none;
+  padding: 0 4px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+.export-list {
+  list-style: none;
+  padding: 4px 0 2px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
   overflow-y: auto;
+  border-top: 1px solid var(--border);
 }
 .export-job {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 12px;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -234,11 +268,134 @@ button.link:hover {
   flex: 1;
   min-width: 0;
 }
-.export-job progress {
+.export-tray progress {
   accent-color: var(--accent);
+  width: 120px;
 }
 .export-error {
   color: var(--err);
+}
+button.icon {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  padding: 2px 6px;
+  font-size: 13px;
+}
+button.icon:hover:not(:disabled) {
+  color: var(--text);
+}
+
+/* ---------- document library ---------- */
+.reader-layout {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.reader-layout > main {
+  min-width: 0;
+}
+.library {
+  width: 220px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--bg-raised);
+  min-height: 0;
+}
+.library.collapsed {
+  width: 40px;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+}
+.library.collapsed button.icon {
+  font-size: 16px;
+}
+.library-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 8px 6px 14px;
+  color: var(--text-dim);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.library-actions {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px 10px;
+}
+.library-actions button {
+  flex: 1;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.library-actions button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.library-list {
+  list-style: none;
+  padding: 0 6px 10px;
+  overflow-y: auto;
+  flex: 1;
+}
+.library-list li {
+  display: flex;
+  align-items: center;
+  border-radius: 7px;
+}
+.library-list li:hover {
+  background: var(--bg-input);
+}
+.library-list li.active {
+  background: var(--accent-soft);
+}
+.library-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  background: none;
+  border: none;
+  padding: 7px 8px;
+  text-align: left;
+}
+.library-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.library-list li.active .library-name {
+  color: var(--accent);
+}
+.library-kind {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.library-remove {
+  visibility: hidden;
+}
+.library-list li:hover .library-remove {
+  visibility: visible;
+}
+.library-empty {
+  color: var(--text-dim);
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.input-actions .back {
+  margin-left: auto;
+}
+.input-actions .back:hover {
+  color: var(--accent);
 }
 .doc-text {
   flex: 1;

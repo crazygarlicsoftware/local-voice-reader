@@ -18,14 +18,14 @@ npm run dev
 ```
 
 That's it — the Electron main process auto-spawns the Python TTS sidecar
-(`server/.venv/bin/uvicorn main:app --port 8765`) and waits for the model to load
+(`server/.venv/bin/uvicorn main:app --port 8865`) and waits for the model to load
 (green "ready" dot, ~15 s first time).
 
 To run the sidecar manually instead (e.g. to watch its logs):
 
 ```bash
 cd server
-.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765
+.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8865
 ```
 
 The app reuses an already-running sidecar rather than spawning a second one.
@@ -122,7 +122,7 @@ Note: `drive.mjs` unsets `ELECTRON_RUN_AS_NODE`, which IDE-embedded shells may s
 ```bash
 cd server
 .venv/bin/python smoke_test.py          # PyTorch/MPS baseline (slow, reference only)
-curl http://127.0.0.1:8765/health       # sidecar + model status
+curl http://127.0.0.1:8865/health       # sidecar + model status
 ```
 
 ## License

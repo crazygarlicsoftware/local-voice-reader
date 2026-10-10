@@ -8,7 +8,7 @@ import { exportNarration, validateNarrationRequest } from './narrationExport'
 import { NarrationQueue } from './narrationQueue'
 import type { NarrationEnqueueResult, NarrationExportRequest } from '../shared/narrationExport'
 
-const SIDECAR_PORT = 8765
+const SIDECAR_PORT = 8865
 // Health checks always hit loopback — that stays reachable even when the
 // sidecar itself is bound to 0.0.0.0 for LAN access.
 const SIDECAR_URL = `http://127.0.0.1:${SIDECAR_PORT}`

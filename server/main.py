@@ -1,7 +1,7 @@
 """Reader TTS sidecar: FastAPI server wrapping mlx-audio Qwen3-TTS.
 
 Run:
-    .venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765
+    .venv/bin/uvicorn main:app --host 127.0.0.1 --port 8865
 
 The Electron main process spawns this, polls /health until model_loaded,
 and kills it on quit.
@@ -359,6 +359,21 @@ async def create_voice(
         preview_b64 = None
 
     return {"voice": profile.to_public(), "preview_wav_base64": preview_b64}
+
+
+class RenameVoiceRequest(BaseModel):
+    name: str
+
+
+@app.patch("/voices/{voice_id}")
+def rename_voice(voice_id: str, req: RenameVoiceRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "name must not be empty")
+    profile = engine.rename_voice(voice_id, name)
+    if profile is None:
+        raise HTTPException(404, "no such voice")
+    return {"voice": profile.to_public()}
 
 
 @app.delete("/voices/{voice_id}")

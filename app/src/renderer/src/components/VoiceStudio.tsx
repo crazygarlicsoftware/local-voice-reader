@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { createVoice, deleteVoice, transcribe, type Voice } from '../lib/tts'
+import { createVoice, deleteVoice, renameVoice, transcribe, type Voice } from '../lib/tts'
 import { encodeWav } from '../lib/wav'
 
 type AudioSource =
@@ -23,6 +23,8 @@ export function VoiceStudio({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [recording, setRecording] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
 
   const recorderRef = useRef<{
     ctx: AudioContext
@@ -121,6 +123,24 @@ export function VoiceStudio({
     }
   }
 
+  const startRename = (v: Voice): void => {
+    setRenamingId(v.id)
+    setRenameDraft(v.name)
+  }
+
+  const saveRename = async (): Promise<void> => {
+    const id = renamingId
+    const next = renameDraft.trim()
+    setRenamingId(null)
+    if (!id || !next || next === voices.find((v) => v.id === id)?.name) return
+    try {
+      await renameVoice(id, next)
+      onChanged()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
   const remove = async (id: string): Promise<void> => {
     if (!confirm('Delete this voice?')) return
     await deleteVoice(id)
@@ -196,12 +216,30 @@ export function VoiceStudio({
           {voices.map((v) => (
             <li key={v.id}>
               <div>
-                <strong>{v.name}</strong>
+                {renamingId === v.id ? (
+                  <input
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={saveRename}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur()
+                      if (e.key === 'Escape') setRenamingId(null)
+                    }}
+                  />
+                ) : (
+                  <strong>{v.name}</strong>
+                )}
                 <span className="voice-ref">“{v.ref_text.slice(0, 80)}…”</span>
               </div>
-              <button className="link" onClick={() => remove(v.id)}>
-                delete
-              </button>
+              <div>
+                <button className="link" onClick={() => startRename(v)}>
+                  rename
+                </button>
+                <button className="link" onClick={() => remove(v.id)}>
+                  delete
+                </button>
+              </div>
             </li>
           ))}
         </ul>

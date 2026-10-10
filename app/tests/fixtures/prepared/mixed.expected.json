@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "languageKey": "en",
+  "sections": [
+    {
+      "id": "v1:0:0:2a013183",
+      "kind": "heading",
+      "displayText": "Reader Guide",
+      "synthesisText": "Reader Guide.",
+      "weight": 12,
+      "pauseAfterMs": 600
+    },
+    {
+      "id": "v1:1:0:236f4e69",
+      "kind": "paragraph",
+      "displayText": "Welcome to the Reader. It parses Markdown and plain text into sections.",
+      "synthesisText": "Welcome to the Reader. It parses Markdown and plain text into sections.",
+      "weight": 71,
+      "pauseAfterMs": 300
+    },
+    {
+      "id": "v1:2:0:892a5727",
+      "kind": "quote",
+      "displayText": "A well-quoted passage survives the parse unchanged.",
+      "synthesisText": "A well-quoted passage survives the parse unchanged.",
+      "weight": 51,
+      "pauseAfterMs": 350
+    },
+    {
+      "id": "v1:3:0:595462f1",
+      "kind": "paragraph",
+      "displayText": "Notes for reviewers:",
+      "synthesisText": "Notes for reviewers:",
+      "weight": 20,
+      "pauseAfterMs": 300
+    },
+    {
+      "id": "v1:4:0:58dd7055",
+      "kind": "list",
+      "displayText": "First, read the introduction carefully.",
+      "synthesisText": "First, read the introduction carefully.",
+      "weight": 39,
+      "pauseAfterMs": 180
+    },
+    {
+      "id": "v1:5:0:d28bf255",
+      "kind": "list",
+      "displayText": "Second, check formatting, links, and tables.",
+      "synthesisText": "Second, check formatting, links, and tables.",
+      "weight": 44,
+      "pauseAfterMs": 180
+    },
+    {
+      "id": "v1:6:0:e7db03a1",
+      "kind": "table",
+      "displayText": "Streaming, Ready",
+      "synthesisText": "Streaming, Ready",
+      "weight": 16,
+      "pauseAfterMs": 0
+    }
+  ]
+}

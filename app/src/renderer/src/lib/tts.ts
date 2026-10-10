@@ -1,4 +1,4 @@
-const BASE = 'http://127.0.0.1:8765'
+const BASE = 'http://127.0.0.1:8865'
 
 export interface Voice {
   id: string
@@ -100,6 +100,17 @@ export async function createVoice(
   const res = await fetch(`${BASE}/voices`, { method: 'POST', body: form })
   if (!res.ok) throw new Error(`create voice failed: ${res.status} ${await res.text()}`)
   return res.json()
+}
+
+export async function renameVoice(id: string, name: string): Promise<Voice> {
+  const res = await fetch(`${BASE}/voices/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  })
+  if (!res.ok) throw new Error(`rename failed: ${res.status} ${await res.text()}`)
+  const body = await res.json()
+  return body.voice
 }
 
 export async function deleteVoice(id: string): Promise<void> {
