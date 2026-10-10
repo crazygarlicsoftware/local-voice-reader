@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { chunkText } from './lib/chunker'
+import { prepareDocument, type PreparedDocument, type ReadSection } from './lib/chunker'
 import {
   downloadModel,
   health,
@@ -26,6 +26,16 @@ import {
 
 type View = 'reader' | 'voices'
 
+interface ActiveDocument {
+  sourceId: string
+  raw: string
+  isMarkdown: boolean
+  prepared: PreparedDocument
+}
+
+// One stable empty list, so effects keyed on the sections don't re-run every render.
+const EMPTY_SECTIONS: ReadSection[] = []
+
 const LANGS = ['auto', 'en', 'zh', 'ja', 'ko', 'de', 'fr', 'ru', 'pt', 'es', 'it']
 
 const fmtSize = (bytes: number): string => {
@@ -49,8 +59,7 @@ export default function App(): React.JSX.Element {
 
   const [draft, setDraft] = useState('')
   const [docName, setDocName] = useState<string | null>(null)
-  const [chunks, setChunks] = useState<string[]>([])
-  const [docId, setDocId] = useState<string | null>(null)
+  const [active, setActive] = useState<ActiveDocument | null>(null)
   const [composing, setComposing] = useState(false)
   const [recents, setRecents] = useState<RecentDoc[]>(loadRecents)
   const [libraryCollapsed, setLibraryCollapsed] = useState(() => {
@@ -61,7 +70,10 @@ export default function App(): React.JSX.Element {
     }
   })
 
-  const player = usePlayer(chunks, voiceId, language)
+  const sections = active?.prepared.sections ?? EMPTY_SECTIONS
+  // The player still takes plain text until Step 4b moves it onto sections.
+  const synthesisTexts = useMemo(() => sections.map((s) => s.synthesisText), [sections])
+  const player = usePlayer(synthesisTexts, voiceId, language)
   const narration = useNarrationExport()
   const activeChunkRef = useRef<HTMLSpanElement | null>(null)
 
@@ -158,10 +170,21 @@ export default function App(): React.JSX.Element {
 
   const showDocument = (id: string, name: string, content: string, markdown: boolean): void => {
     setComposing(false)
-    if (id === docId) return // already open; keep the reading position
-    setChunks(chunkText(content, markdown))
+    if (id === active?.sourceId) return // already open; keep the reading position
+    setActive({
+      sourceId: id,
+      raw: content,
+      isMarkdown: markdown,
+      prepared: prepareDocument(content, markdown, language)
+    })
     setDocName(name)
-    setDocId(id)
+  }
+
+  // Re-prepare from the raw text kept in state (not recents), so this also works
+  // for pastes too large to store.
+  const changeLanguage = (next: string): void => {
+    setLanguage(next)
+    setActive((cur) => cur && { ...cur, prepared: prepareDocument(cur.raw, cur.isMarkdown, next) })
   }
 
   const loadDraft = (): void => {
@@ -218,7 +241,7 @@ export default function App(): React.JSX.Element {
   const exportDocument = (): void => {
     if (!voiceId) return
     void narration.enqueue({
-      chunks,
+      chunks: synthesisTexts,
       voiceId,
       language,
       rate: player.rate,
@@ -226,7 +249,7 @@ export default function App(): React.JSX.Element {
     })
   }
 
-  // Space toggles playback; arrows skip chunks (unless typing). ⌘N / ⌘O start or open a document.
+  // Space toggles playback; arrows skip sections (unless typing). ⌘N / ⌘O start or open a document.
   const openFileRef = useRef(openFile)
   useEffect(() => {
     openFileRef.current = openFile
@@ -241,18 +264,18 @@ export default function App(): React.JSX.Element {
         return
       }
       if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) return
-      if (e.code === 'Space' && chunks.length) {
+      if (e.code === 'Space' && sections.length) {
         e.preventDefault()
         player.toggle()
-      } else if (e.code === 'ArrowRight' && chunks.length) {
+      } else if (e.code === 'ArrowRight' && sections.length) {
         player.next()
-      } else if (e.code === 'ArrowLeft' && chunks.length) {
+      } else if (e.code === 'ArrowLeft' && sections.length) {
         player.prev()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [player, chunks.length])
+  }, [player, sections.length])
 
   const statusLabel = useMemo(() => {
     if (downloadProgress) {
@@ -306,7 +329,7 @@ export default function App(): React.JSX.Element {
               </option>
             ))}
           </select>
-          <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+          <select value={language} onChange={(e) => changeLanguage(e.target.value)}>
             {LANGS.map((l) => (
               <option key={l} value={l}>
                 {l}
@@ -377,8 +400,8 @@ export default function App(): React.JSX.Element {
         <div className="reader-layout">
           <Library
             docs={recents}
-            activeId={docId}
-            composing={composing || chunks.length === 0}
+            activeId={active?.sourceId ?? null}
+            composing={composing || sections.length === 0}
             collapsed={libraryCollapsed}
             onToggleCollapsed={toggleLibrary}
             onNew={() => setComposing(true)}
@@ -386,7 +409,7 @@ export default function App(): React.JSX.Element {
             onSelect={openRecent}
             onRemove={(doc) => updateRecents((docs) => docs.filter((d) => d.id !== doc.id))}
           />
-          {composing || chunks.length === 0 ? (
+          {composing || sections.length === 0 ? (
             <main className="input-view">
               <textarea
                 placeholder="Paste text or markdown here…"
@@ -398,7 +421,7 @@ export default function App(): React.JSX.Element {
                   Read this
                 </button>
                 <button onClick={openFile}>Open .md / .txt…</button>
-                {chunks.length > 0 && (
+                {sections.length > 0 && (
                   <button className="link back" onClick={() => setComposing(false)}>
                     Back to {docName}
                   </button>
@@ -409,7 +432,7 @@ export default function App(): React.JSX.Element {
             <main className="doc-view">
               <div className="doc-header">
                 <span className="doc-name">{docName}</span>
-                <span className="doc-meta">{chunks.length} chunks</span>
+                <span className="doc-meta">{sections.length} sections</span>
                 <button
                   className="export-button"
                   onClick={exportDocument}
@@ -420,14 +443,15 @@ export default function App(): React.JSX.Element {
                 </button>
               </div>
               <article className="doc-text">
-                {chunks.map((c, i) => (
+                {sections.map((section, i) => (
                   <span
-                    key={i}
+                    key={section.id}
+                    data-kind={section.kind}
                     ref={i === player.index ? activeChunkRef : undefined}
                     className={`chunk ${i === player.index ? 'current' : ''} ${i < player.index ? 'done' : ''}`}
                     onClick={() => player.seekTo(i)}
                   >
-                    {c}{' '}
+                    {section.displayText}{' '}
                   </span>
                 ))}
               </article>
@@ -436,10 +460,10 @@ export default function App(): React.JSX.Element {
         </div>
       )}
 
-      {view === 'reader' && chunks.length > 0 && (
+      {view === 'reader' && sections.length > 0 && (
         <Transport
           player={player}
-          chunkCount={chunks.length}
+          sectionCount={sections.length}
           disabled={!serverReady || !voiceId || modelSwitching}
         />
       )}

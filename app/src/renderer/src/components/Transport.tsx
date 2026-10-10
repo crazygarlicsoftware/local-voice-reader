@@ -5,16 +5,16 @@ const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
 export function Transport({
   player,
-  chunkCount,
+  sectionCount,
   disabled
 }: {
   player: Player
-  chunkCount: number
+  sectionCount: number
   disabled: boolean
 }): React.JSX.Element {
   // While dragging, show the pointer's position immediately but only call
   // seekTo (which triggers a synth fetch) once on release — calling it on
-  // every pointer move would fire a request per chunk crossed while dragging.
+  // every pointer move would fire a request per section crossed while dragging.
   const [dragFrac, setDragFrac] = useState<number | null>(null)
 
   const fracFromEvent = (e: { clientX: number }, rect: DOMRect): number => {
@@ -23,7 +23,7 @@ export function Transport({
   }
 
   const onTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (disabled || !chunkCount) return
+    if (disabled || !sectionCount) return
     e.currentTarget.setPointerCapture(e.pointerId)
     setDragFrac(fracFromEvent(e, e.currentTarget.getBoundingClientRect()))
   }
@@ -36,7 +36,7 @@ export function Transport({
   const onTrackPointerUp = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (dragFrac === null) return
     e.currentTarget.releasePointerCapture(e.pointerId)
-    player.seekTo(Math.floor(dragFrac * chunkCount))
+    player.seekTo(Math.floor(dragFrac * sectionCount))
     setDragFrac(null)
   }
 
@@ -71,7 +71,7 @@ export function Transport({
             ⏭
           </button>
           <span className="chunk-counter">
-            {player.index + 1} / {chunkCount}
+            {player.index + 1} / {sectionCount}
             {player.buffering && <em> generating…</em>}
           </span>
         </div>
