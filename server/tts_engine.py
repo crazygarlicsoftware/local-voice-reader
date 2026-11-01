@@ -11,6 +11,7 @@ guards the voice registry, so a voice can't change under an in-flight generation
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ from pathlib import Path
 import numpy as np
 
 from synthesis_identity import SynthesisIdentity
+
+log = logging.getLogger("reader.tts")
 
 MODEL_CHOICES = {
     "0.6B": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit",
@@ -159,7 +162,15 @@ def downloaded_bytes(model_repo: str) -> int:
     root = _repo_cache_dir(model_repo)
     if not root.exists():
         return 0
-    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+    total = 0
+    for p in root.rglob("*"):
+        # Files can vanish/rename mid-walk while hf is downloading; skip them.
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
 
 
 def _normalize_loudness(audio: np.ndarray, target_dbfs: float) -> np.ndarray:
@@ -269,8 +280,10 @@ class TTSEngine:
         with self._lock:
             if model_repo == self.model_repo and self._model is not None:
                 return
+            started = time.monotonic()
             new_model = load_model(model_repo)
             self._model = new_model
+            log.info("model switched: %s in %.1fs", model_repo, time.monotonic() - started)
             self.model_repo = model_repo
             self.model_error = None
 
@@ -312,7 +325,9 @@ class TTSEngine:
     def _load_locked(self) -> None:
         from mlx_audio.tts.utils import load_model
 
+        started = time.monotonic()
         self._model = load_model(self.model_repo)
+        log.info("model loaded: %s in %.1fs", self.model_repo, time.monotonic() - started)
 
     @property
     def loaded(self) -> bool:
@@ -490,6 +505,7 @@ class TTSEngine:
             if voice is None:
                 raise KeyError(f"unknown voice: {voice_id}")
             identity = self._check_identity_locked(voice, language, params, expected)
+            started = time.monotonic()
             segments = list(
                 self._model.generate(
                     text=text,
@@ -512,6 +528,10 @@ class TTSEngine:
         audio = np.concatenate(cpu_audio).astype(np.float32)
         audio = _normalize_loudness(audio, TARGET_DBFS)
         audio = _apply_fade(audio, sr, FADE_SECONDS)
+        log.info(
+            "section: %d chars -> %.1fs audio in %.1fs",
+            len(text), audio.shape[0] / sr, time.monotonic() - started,
+        )
 
         # Clear MPS memory pool between synthesis calls. MLX keeps freed blocks in its internal
         # memory pool and doesn't release them back to macOS until forced, which causes progressive
@@ -569,6 +589,8 @@ class TTSEngine:
                 stream=True, streaming_interval=params.streaming_interval,
                 **params.model_kwargs(),
             )
+            started = time.monotonic()
+            samples = 0
             try:
                 on_started(StreamStart(sample_rate=self._model.sample_rate))
                 for result in gen:
@@ -577,9 +599,15 @@ class TTSEngine:
                     # (Codex note) copy into CPU-owned memory while the lock is held
                     pcm = np.array(result.audio, dtype=np.float32, copy=True)
                     del result
+                    samples += pcm.shape[0]
                     if not sink.put(pcm):
                         break
             finally:
+                log.info(
+                    "stream section: %d chars -> %.1fs audio in %.1fs%s",
+                    len(text), samples / self._model.sample_rate, time.monotonic() - started,
+                    " (stopped)" if stop.is_set() else "",
+                )
                 gen.close()  # no-op if finished; runs the library's cleanup if we stopped early
                 decoder = getattr(getattr(self._model, "speech_tokenizer", None), "decoder", None)
                 if decoder is not None and hasattr(decoder, "reset_streaming_state"):
@@ -590,4 +618,12 @@ class TTSEngine:
         import gc
         import mlx.core as mx
         gc.collect()
+        # Peak covers everything since the last release, i.e. the section just
+        # generated (the lock serializes sections). Cache is what clear_cache frees.
+        log.info(
+            "mlx memory: peak %.2f GB, cache %.2f GB, active %.2f GB",
+            mx.get_peak_memory() / 1e9, mx.get_cache_memory() / 1e9,
+            mx.get_active_memory() / 1e9,
+        )
         mx.clear_cache()
+        mx.reset_peak_memory()

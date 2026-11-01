@@ -594,3 +594,110 @@ button.recording {
   font-size: 12px;
   margin-top: 3px;
 }
+
+/* ---------- settings ---------- */
+.settings {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  padding: 28px;
+  max-width: 720px;
+  overflow-y: auto;
+}
+.settings h2 {
+  font-size: 16px;
+  margin-bottom: 4px;
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.settings-toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.settings-toggle input:disabled,
+.settings-toggle input:disabled + span {
+  cursor: default;
+  opacity: 0.6;
+}
+.settings input:focus-visible,
+.settings button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.settings-effective {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.settings-effective.mode-lan {
+  color: var(--ok);
+  font-weight: 600;
+}
+.settings-effective.mode-busy,
+.settings-effective.mode-external,
+.settings-effective.mode-unknown {
+  color: var(--warn);
+}
+.settings-warning {
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 7px;
+  color: var(--warn);
+  font-size: 13px;
+}
+.settings-error {
+  padding: 8px 12px;
+  border: 1px solid var(--err);
+  border-radius: 7px;
+  color: var(--err);
+  font-size: 13px;
+  user-select: text;
+}
+.settings-urls ul,
+.settings-voices {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.settings-urls li,
+.settings-voices li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.settings-iface {
+  color: var(--text-dim);
+}
+.settings-actions {
+  display: flex;
+  gap: 10px;
+}
+.settings code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.selectable {
+  user-select: text;
+  cursor: text;
+}

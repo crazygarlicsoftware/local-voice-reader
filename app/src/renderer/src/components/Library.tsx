@@ -31,6 +31,9 @@ export function Library({
         <button className="icon" onClick={onNew} title="New document (⌘N)">
           +
         </button>
+        <button className="icon" onClick={onOpenFile} title="Open a .md or .txt file (⌘O)">
+          ↥
+        </button>
       </aside>
     )
   }

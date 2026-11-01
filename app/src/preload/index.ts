@@ -5,6 +5,7 @@ import type {
   NarrationExportRequest,
   NarrationJob
 } from '../shared/narrationExport'
+import type { LanAccessStatus, LanCopyResult } from '../shared/lanAccess'
 
 const api = {
   sidecarStatus: (): Promise<{ healthy: boolean; url: string }> =>
@@ -26,7 +27,14 @@ const api = {
       callback(jobs)
     ipcRenderer.on('narration:jobs', listener)
     return () => ipcRenderer.removeListener('narration:jobs', listener)
-  }
+  },
+  // LAN access: status and success flags only — the token never crosses this bridge.
+  getLanAccessStatus: (): Promise<LanAccessStatus> => ipcRenderer.invoke('lan:status'),
+  setLanAccessEnabled: (enabled: boolean): Promise<LanAccessStatus> =>
+    ipcRenderer.invoke('lan:setEnabled', enabled),
+  regenerateLanAccessToken: (): Promise<LanAccessStatus> =>
+    ipcRenderer.invoke('lan:regenerateToken'),
+  copyLanAccessToken: (): Promise<LanCopyResult> => ipcRenderer.invoke('lan:copyToken')
 }
 
 export type ReaderApi = typeof api

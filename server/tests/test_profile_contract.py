@@ -57,7 +57,7 @@ def engine(tmp_path, monkeypatch):
 def _post(path, **kwargs):
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             return await client.post(path, **kwargs)
 
     return asyncio.run(scenario())

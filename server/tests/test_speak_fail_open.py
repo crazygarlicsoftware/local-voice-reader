@@ -37,7 +37,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main.engine, "load", lambda: None)
     monkeypatch.setattr(main.engine, "_model", object())  # engine.loaded -> True
     monkeypatch.setattr(main.engine, "voice_exists_unlocked", lambda voice_id: True)
-    with TestClient(main.app) as c:
+    with TestClient(main.app, base_url="http://127.0.0.1:8865", client=("127.0.0.1", 50000)) as c:
         yield c
 
 

@@ -177,7 +177,7 @@ def test_voices_endpoint_lists_revision_and_patch_delete_use_the_executor(
 
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             listed = await client.get("/voices")
             renamed = await client.patch(f"/voices/{voice.id}", json={"name": "Renamed"})
             missing = await client.patch("/voices/nope", json={"name": "x"})
@@ -206,7 +206,7 @@ def test_create_voice_endpoint_converts_then_commits(engine, monkeypatch):
 
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             return await client.post(
                 "/voices",
                 data={"name": "My Voice", "ref_text": "hello"},

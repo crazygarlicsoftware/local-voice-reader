@@ -46,7 +46,7 @@ def _speak(client, text, **extra):
 def test_reading_overtakes_a_waiting_export_section(synth_log):
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             first = asyncio.create_task(_speak(client, "read-1"))
             await asyncio.sleep(0.02)
             export = asyncio.create_task(_speak(client, "export-1", priority="background"))
@@ -68,7 +68,7 @@ def test_export_waits_through_back_to_back_reading(synth_log):
 
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             reading = asyncio.create_task(reader(client))
             await asyncio.sleep(0.02)
             export = await _speak(client, "export-1", priority="background")
@@ -84,7 +84,7 @@ def test_export_rejects_a_section_after_the_model_changed(synth_log, monkeypatch
 
     async def scenario():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8865") as client:
             same = await _speak(client, "a", priority="background", expected_model="repo/current")
             changed = await _speak(client, "b", priority="background", expected_model="repo/old")
         return same, changed

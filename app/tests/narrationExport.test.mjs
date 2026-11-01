@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { transformWithEsbuild } from 'vite'
 
+const LOCAL_SECRET = 'L'.repeat(43)
 const source = await readFile(new URL('../src/main/narrationExport.ts', import.meta.url), 'utf8')
 const { code } = await transformWithEsbuild(source, 'narrationExport.ts', { format: 'esm' })
 const { exportNarration } = await import(
@@ -94,7 +95,7 @@ async function fixture(t, respond) {
     options: {
       destination,
       sidecarUrl: `http://127.0.0.1:${server.address().port}`,
-      apiKey: 'test-key',
+      localClientSecret: LOCAL_SECRET,
       signal: controller.signal,
       onProgress: (value) => progress.push(value)
     }
@@ -114,7 +115,13 @@ test('exports every section in order as compressed mono AAC, with the selected v
   )
   for (const call of f.calls) {
     assert.equal(call.url, '/speak')
-    assert.equal(call.headers['x-api-key'], 'test-key')
+    // The LAN token is never sent, and nothing marks this as a browser request
+    // (which the loopback sidecar would reject without the local client secret).
+    assert.equal(call.headers['x-api-key'], undefined)
+    assert.equal(call.headers.origin, undefined)
+    assert.equal(call.headers['sec-fetch-site'], undefined)
+    // Main authenticates its own requests with the per-launch local client secret.
+    assert.equal(call.headers['x-reader-local-client'], LOCAL_SECRET)
     assert.equal(call.body.voice_id, request.voiceId)
     assert.equal(call.body.language, request.language)
     assert.equal(call.body.format, 'wav')

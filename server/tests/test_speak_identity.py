@@ -40,6 +40,10 @@ class CountingNormalizer:
         return text.upper()
 
 
+RENDERER_ORIGIN = "http://localhost:5173"
+RENDERER_SECRET = "r" * 43  # stands in for the per-launch local client secret
+
+
 @pytest.fixture()
 def rig(tmp_path, monkeypatch):
     engine = TTSEngine(tmp_path / "voices", model_repo="repo/A")
@@ -52,6 +56,9 @@ def rig(tmp_path, monkeypatch):
         scheduler=SpeakScheduler(),
         encoder_factory=OpusWebmEncoder,
         speak_executor=executor,
+        auth=main.NetworkAuthConfig(
+            local_client_secret=RENDERER_SECRET, trusted_origins=(RENDERER_ORIGIN,)
+        ),
     )
     normalizer = CountingNormalizer()
     monkeypatch.setattr(main, "_normalizer", normalizer)
@@ -89,7 +96,7 @@ def _lock_held_elsewhere(engine, limit=1.0):
 
 
 def _client(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8865")
 
 
 def _pinned(rig, **overrides):
@@ -187,7 +194,11 @@ def test_unknown_voice_is_a_quick_404_even_while_the_lock_is_held(rig):
 
 
 def test_header_decodes_to_exactly_the_executor_resolved_identity(rig):
-    resp = _post(rig, _pinned(rig), headers={"Origin": "http://localhost:5173"})
+    # A renderer request: browser Origin plus the secret main injects for it.
+    resp = _post(
+        rig, _pinned(rig),
+        headers={"Origin": RENDERER_ORIGIN, "X-Reader-Local-Client": RENDERER_SECRET},
+    )
     assert resp.status_code == 200, resp.text
     assert decode_identity(resp.headers[IDENTITY_HEADER]) == SynthesisIdentity(
         language="en",

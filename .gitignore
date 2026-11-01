@@ -2,3 +2,7 @@ sdlc/
 __pycache__/
 *.pyc
 plan.md
+server/logs/
+.DS_Store
+*.tsbuildinfo
+.coverage

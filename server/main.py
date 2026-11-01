@@ -23,13 +23,20 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import asyncio
 import base64
 import concurrent.futures
+import hmac
 import io
+import ipaddress
 import json
+import logging
+import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -38,7 +45,7 @@ from fastapi import APIRouter, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from speak_scheduler import SpeakScheduler
 from stt_engine import DEFAULT_MODEL as STT_MODEL
@@ -65,6 +72,29 @@ from tts_engine import (
 # (NFR-SEC-001). It is invoked ONLY from the synthesis path below, never from
 # the render/display path (NFR-REL-002 / TASK-REQ6-RDQ-002: single call site).
 import normalizer as _normalizer
+
+
+def _setup_file_logging() -> None:
+    """Write sidecar logs to READER_LOG_DIR. The Electron app sets it (it discards the
+    sidecar's stdout/stderr); unset, e.g. under pytest, means no log file."""
+    log_dir = os.environ.get("READER_LOG_DIR")
+    if not log_dir:
+        return
+    try:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            Path(log_dir) / "sidecar.log", maxBytes=5_000_000, backupCount=3
+        )
+    except OSError:
+        return  # a log file must never stop the sidecar from starting
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger("reader").setLevel(logging.INFO)
+    # "uvicorn.error" carries startup messages and request tracebacks.
+    for name in ("reader", "uvicorn.error"):
+        logging.getLogger(name).addHandler(handler)
+
+
+_setup_file_logging()
 
 _APP_SUPPORT = Path.home() / "Library" / "Application Support"
 APP_DIR = _APP_SUPPORT / "Local Voice Reader"
@@ -137,28 +167,465 @@ class AppDeps:
 async def lifespan(app: FastAPI):
     deps: AppDeps = app.state.deps
     loop = asyncio.get_event_loop()
-    # Every voice needs a revision before any request can read one. This only
-    # touches small meta.json files, so it's quick, but it takes the engine lock.
-    await loop.run_in_executor(deps.speak_executor, deps.engine.migrate_voice_revisions)
-    # Load the TTS model off the event loop so /health responds during startup.
-    # STT loads lazily on first /transcribe call instead — it's used rarely
-    # (once per new voice) and shouldn't slow down every app launch.
-    loop.run_in_executor(deps.speak_executor, deps.engine.load)
-    yield
+    # Parent-death watchdog: started here (not at import) and only when the Electron
+    # app passed READER_PARENT_PID, so importing main (tests, tools) starts no thread.
+    # Started first, so a parent that dies during migration/startup is still noticed.
+    watchdog_stop = threading.Event()
+    start_parent_watchdog(getattr(app.state, "parent_pid", None), watchdog_stop)
+    try:
+        # Every voice needs a revision before any request can read one. This only
+        # touches small meta.json files, so it's quick, but it takes the engine lock.
+        await loop.run_in_executor(deps.speak_executor, deps.engine.migrate_voice_revisions)
+        # Load the TTS model off the event loop so /health responds during startup.
+        # STT loads lazily on first /transcribe call instead — it's used rarely
+        # (once per new voice) and shouldn't slow down every app launch.
+        loop.run_in_executor(deps.speak_executor, deps.engine.load)
+        yield
+    finally:
+        watchdog_stop.set()
 
 
-# Set READER_HOST=0.0.0.0 (see app/src/main/index.ts) to expose this sidecar
-# to the LAN. When doing that, also set READER_API_KEY so callers must send
-# a matching X-API-Key header; /health stays open (no audio/voice data) so
-# local polling keeps working either way. Unset = no auth, loopback-only.
-_API_KEY = os.environ.get("READER_API_KEY")
+# ---------------------------------------------------------------------------
+# Network authorization (plan-secure-lan-access.md, "FastAPI authorization design").
+#
+# Uvicorn owns socket binding, so this layer cannot know whether it is wildcard
+# bound; it decides per request from the direct ASGI peer (proxy headers must
+# stay disabled). Loopback peers are local clients; every other peer is remote
+# and may only reach the inference allowlist with the LAN token. Token and
+# secret values are never logged or returned.
+# ---------------------------------------------------------------------------
+
+_auth_log = logging.getLogger("reader.auth")
+
+MIN_SECRET_LENGTH = 32
+DEFAULT_PORT = 8865
+LOCAL_CLIENT_HEADER = "x-reader-local-client"
+API_KEY_HEADER = "x-api-key"
+# Exact (method, scope path) pairs a remote peer may call with the LAN token.
+# No prefixes, no normalization: "/speak/" and "/speak?x" handling is explicit.
+REMOTE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({("GET", "/health"), ("POST", "/speak")})
 
 
-async def _require_api_key(request, call_next):
-    if _API_KEY and request.url.path != "/health":
-        if request.headers.get("x-api-key") != _API_KEY:
-            return Response(status_code=401, content="missing or invalid X-API-Key")
-    return await call_next(request)
+@dataclass(frozen=True)
+class NetworkAuthConfig:
+    """Everything the auth middleware and /health need; injectable for tests."""
+
+    network_mode: Literal["loopback", "lan"] = "loopback"
+    # The LAN token. None (or anything shorter than MIN_SECRET_LENGTH) means no
+    # token is configured, which rejects every remote request.
+    api_key: str | None = None
+    # Per-launch secret the Electron main process injects into renderer requests.
+    local_client_secret: str | None = None
+    # CORS only (response readability for the renderer); never an authorization input.
+    trusted_origins: tuple[str, ...] = ()
+    instance_id: str | None = None
+    port: int = DEFAULT_PORT
+    # Concurrent in-flight caps for authorized remote requests; loopback is never counted.
+    remote_max_in_flight: int = 8
+    remote_max_per_peer: int = 2
+    # Remote POST /speak (synthesis + encode) in flight across all peers; part of the
+    # total above, so the local app keeps most of the single synthesis thread.
+    remote_max_speak_in_flight: int = 2
+    # Total time a remote client has to deliver its request body (slow-body guard).
+    remote_body_timeout_seconds: float = 10.0
+
+    @property
+    def lan_token_configured(self) -> bool:
+        return bool(self.api_key) and len(self.api_key) >= MIN_SECRET_LENGTH
+
+    @property
+    def loopback_authorities(self) -> frozenset[str]:
+        return frozenset(f"{h}:{self.port}" for h in ("127.0.0.1", "localhost", "[::1]"))
+
+
+def auth_config_from_env(env: dict[str, str] | None = None) -> NetworkAuthConfig:
+    """Build the auth config from READER_* variables, failing closed on misconfiguration.
+
+    Raises ValueError (so the sidecar refuses to start) when LAN mode lacks a strong
+    token, the mode or port is invalid, or a local client secret is set but weak.
+    Error messages never include secret values.
+    """
+    env = os.environ if env is None else env
+    mode = (env.get("READER_NETWORK_MODE") or "loopback").strip()
+    if mode not in ("loopback", "lan"):
+        raise ValueError("READER_NETWORK_MODE must be 'loopback' or 'lan'")
+    api_key = env.get("READER_API_KEY") or None
+    if api_key is not None and len(api_key) < MIN_SECRET_LENGTH:
+        if mode == "lan":
+            raise ValueError(
+                f"READER_NETWORK_MODE=lan requires READER_API_KEY of at least {MIN_SECRET_LENGTH} characters"
+            )
+        api_key = None  # too weak to authorize anyone: remote requests are rejected
+    if mode == "lan" and api_key is None:
+        raise ValueError("READER_NETWORK_MODE=lan requires READER_API_KEY")
+    secret = env.get("READER_LOCAL_CLIENT_SECRET") or None
+    if secret is not None and len(secret) < MIN_SECRET_LENGTH:
+        raise ValueError(f"READER_LOCAL_CLIENT_SECRET must be at least {MIN_SECRET_LENGTH} characters")
+    origins = tuple(
+        o for o in (part.strip() for part in (env.get("READER_TRUSTED_ORIGINS") or "").split(","))
+        if o and o != "*"  # a wildcard would undo the narrowing; CORS stays exact-match only
+    )
+    port_raw = (env.get("READER_PORT") or str(DEFAULT_PORT)).strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        raise ValueError("READER_PORT must be an integer") from None
+    if not 0 < port < 65536:
+        raise ValueError("READER_PORT must be between 1 and 65535")
+    return NetworkAuthConfig(
+        network_mode=mode,  # type: ignore[arg-type]
+        api_key=api_key,
+        local_client_secret=secret,
+        trusted_origins=origins,
+        instance_id=env.get("READER_INSTANCE_ID") or None,
+        port=port,
+    )
+
+
+def peer_is_loopback(client) -> bool:
+    """True only for a parseable loopback ASGI peer; anything else is remote."""
+    if not client:
+        return False
+    try:
+        ip = ipaddress.ip_address(client[0])
+    except (TypeError, ValueError, IndexError):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped  # ::ffff:127.0.0.1 is the IPv4 loopback seen on a dual-stack socket
+    return ip.is_loopback
+
+
+def _header_values(scope, name: bytes) -> list[bytes]:
+    return [v for k, v in scope.get("headers") or () if k.lower() == name]
+
+
+def _secret_matches(scope, header: str, secret: str | None) -> bool:
+    """Constant-time match; duplicated headers never authorize."""
+    if not secret:
+        return False
+    values = _header_values(scope, header.encode())
+    return len(values) == 1 and hmac.compare_digest(values[0], secret.encode())
+
+
+@dataclass(frozen=True)
+class AuthDecision:
+    allow: bool
+    status: int = 200
+    reason: str = ""
+
+
+def authorize(scope, config: NetworkAuthConfig) -> AuthDecision:
+    """The full per-request decision; see the plan's decision tree."""
+    method = scope.get("method", "WEBSOCKET") if scope["type"] == "http" else "WEBSOCKET"
+    path = scope.get("path", "")
+    if peer_is_loopback(scope.get("client")):
+        hosts = _header_values(scope, b"host")
+        if len(hosts) != 1 or hosts[0].decode("latin-1").lower() not in config.loopback_authorities:
+            return AuthDecision(False, 403, "host is not a loopback authority")
+        if _secret_matches(scope, LOCAL_CLIENT_HEADER, config.local_client_secret):
+            return AuthDecision(True)
+        origins = [v.decode("latin-1") for v in _header_values(scope, b"origin")]
+        if (
+            method == "OPTIONS"
+            and _header_values(scope, b"access-control-request-method")
+            and len(origins) == 1
+            and origins[0] in config.trusted_origins
+        ):
+            return AuthDecision(True)  # CORSMiddleware answers it; no route runs
+        fetch_site = [v.decode("latin-1").lower() for v in _header_values(scope, b"sec-fetch-site")]
+        if origins or any(v != "none" for v in fetch_site):
+            return AuthDecision(False, 403, "browser request without local client credential")
+        return AuthDecision(True)
+    if not config.lan_token_configured:
+        return AuthDecision(False, 403, "remote access is not enabled")
+    if not _secret_matches(scope, API_KEY_HEADER, config.api_key):
+        return AuthDecision(False, 401, "missing or invalid X-API-Key")
+    if (method, path) not in REMOTE_ALLOWLIST:
+        return AuthDecision(False, 403, "route is not available remotely")
+    return AuthDecision(True)
+
+
+_IPV6_PREFIX_MASK = ~((1 << 64) - 1) & ((1 << 128) - 1)
+
+
+def _peer_key(client) -> str:
+    """One counter per remote peer; never loopback. IPv4 (and IPv4-mapped IPv6) is
+    keyed by address; other IPv6 by its /64, since one host can trivially rotate
+    through the addresses of its prefix (privacy addresses, SLAAC)."""
+    try:
+        ip = ipaddress.ip_address(client[0])
+    except (TypeError, ValueError, IndexError):
+        return "?"
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        # int() drops any %zone, so link-local peers on one interface share a key too.
+        return f"{ipaddress.IPv6Address(int(ip) & _IPV6_PREFIX_MASK)}/64"
+    return str(ip)
+
+
+class RemoteRequestLimiter:
+    """Caps concurrent remote requests, in total, per peer, and remote /speak globally.
+
+    Replaces uvicorn's --limit-concurrency, which counts every connection, so LAN
+    peers could exhaust it and make uvicorn 503 the local app. Single event loop:
+    no lock needed (acquire/release never await).
+    """
+
+    def __init__(self, max_in_flight: int, max_per_peer: int, max_speak: int = 2):
+        self.max_in_flight = max_in_flight
+        self.max_per_peer = max_per_peer
+        self.max_speak = max_speak
+        self.in_flight = 0
+        self.speak_in_flight = 0
+        self.per_peer: dict[str, int] = {}
+
+    def try_acquire(self, peer: str, speak: bool = False) -> bool:
+        if self.in_flight >= self.max_in_flight or self.per_peer.get(peer, 0) >= self.max_per_peer:
+            return False
+        if speak and self.speak_in_flight >= self.max_speak:
+            return False
+        self.in_flight += 1
+        self.per_peer[peer] = self.per_peer.get(peer, 0) + 1
+        if speak:
+            self.speak_in_flight += 1
+        return True
+
+    def release(self, peer: str, speak: bool = False) -> None:
+        if speak:
+            self.speak_in_flight -= 1
+        self.in_flight -= 1
+        left = self.per_peer[peer] - 1
+        if left:
+            self.per_peer[peer] = left
+        else:
+            del self.per_peer[peer]
+
+
+REMOTE_BUSY_RETRY_AFTER_SECONDS = 2
+
+
+class NetworkAuthMiddleware:
+    """Pure ASGI middleware; must be the outermost user middleware (added after CORS)."""
+
+    def __init__(self, app, config: NetworkAuthConfig):
+        self.app = app
+        self.config = config
+        self.limiter = RemoteRequestLimiter(
+            config.remote_max_in_flight, config.remote_max_per_peer, config.remote_max_speak_in_flight
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        decision = authorize(scope, self.config)
+        if not decision.allow:
+            # DEBUG (an unauthenticated LAN peer can trigger this at will, so it must not
+            # flood the log). Method/path/reason only, never header values; %r keeps a
+            # crafted path from forging log lines.
+            _auth_log.debug(
+                "rejected %r %r: %s", scope.get("method", scope["type"]), scope.get("path", ""), decision.reason
+            )
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await _send_json(send, decision.status, decision.reason)
+            return
+        local = peer_is_loopback(scope.get("client"))
+        # Routes read this to decide what a remote caller may see or do; a missing
+        # marker always means "remote".
+        scope["reader.peer_is_loopback"] = local
+        if local:
+            await self.app(scope, receive, send)
+            return
+        # Authorized remote request: counted from here (rejections above are answered
+        # at once without reading a body, so they hold nothing) until the app returns,
+        # raises, or the client disconnects. Loopback is never counted, so LAN load
+        # can never make the local app's requests fail.
+        peer = _peer_key(scope.get("client"))
+        # Remote synthesis is additionally capped globally (allowlist paths are exact).
+        speak = scope["type"] == "http" and scope.get("method") == "POST" and scope.get("path") == "/speak"
+        if not self.limiter.try_acquire(peer, speak):
+            _auth_log.debug("remote request cap reached for a peer; answering 503")
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1013})  # try again later
+                return
+            await _send_json(
+                send, 503, "too many concurrent remote requests",
+                headers=[(b"retry-after", str(REMOTE_BUSY_RETRY_AFTER_SECONDS).encode())],
+            )
+            return
+        try:
+            if scope["type"] == "http":
+                receive = await _buffer_remote_body(
+                    scope, receive, send, timeout=self.config.remote_body_timeout_seconds
+                )
+                if receive is None:
+                    return  # already answered (400/408/413) or the client is gone
+            await self.app(scope, receive, send)
+        finally:
+            self.limiter.release(peer, speak)
+
+
+# Remote abuse limits (local clients are unchanged). A /speak JSON body is a few KiB.
+REMOTE_MAX_BODY_BYTES = 256 * 1024
+# Bounds one remote synthesis (and its encode) so a LAN caller can't hold the single
+# synthesis thread for minutes; local reading/export is unaffected.
+REMOTE_MAX_TEXT_CHARS = 4000
+
+
+async def _send_json(send, status: int, detail: str, headers: list[tuple[bytes, bytes]] | None = None) -> None:
+    body = json.dumps({"detail": detail}).encode()
+    await send({
+        "type": "http.response.start",
+        "status": status,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            *(headers or ()),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+_CONTENT_LENGTH_RE = re.compile(rb"[0-9]{1,20}")
+
+
+REMOTE_BODY_TIMEOUT_SECONDS = 10.0
+_TOO_LARGE = object()
+
+
+async def _buffer_remote_body(scope, receive, send, timeout: float = REMOTE_BODY_TIMEOUT_SECONDS):
+    """Read a remote request body up to REMOTE_MAX_BODY_BYTES, answering 413 (and
+    returning None) past it, whether or not Content-Length was declared; a duplicate
+    or non-numeric Content-Length is a 400. The whole body must arrive within
+    `timeout` seconds, else 408 (a slow-body client cannot hold a remote slot). A
+    client that disconnects mid-body gets no response and the app never runs (None).
+    Otherwise returns a receive callable that replays the body, then defers to the
+    real one (so request.is_disconnected() keeps working)."""
+    lengths = _header_values(scope, b"content-length")
+    if lengths:
+        if len(lengths) != 1 or not _CONTENT_LENGTH_RE.fullmatch(lengths[0]):
+            await _send_json(send, 400, "invalid content-length")
+            return None
+        if int(lengths[0]) > REMOTE_MAX_BODY_BYTES:
+            await _send_json(send, 413, "request body too large")
+            return None
+
+    async def read_all():
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return None  # disconnected while sending the body: nobody to answer
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > REMOTE_MAX_BODY_BYTES:
+                return _TOO_LARGE
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                return b"".join(chunks)
+
+    try:
+        body = await asyncio.wait_for(read_all(), timeout)
+    except asyncio.TimeoutError:
+        # The unread rest of the body makes the connection unusable: close it.
+        await _send_json(send, 408, "request body timeout", headers=[(b"connection", b"close")])
+        return None
+    if body is None:
+        return None
+    if body is _TOO_LARGE:
+        # Like the 408: the unread rest of the body makes the connection unusable.
+        await _send_json(send, 413, "request body too large", headers=[(b"connection", b"close")])
+        return None
+    pending = {"type": "http.request", "body": body, "more_body": False}
+    replayed = False
+
+    async def replay():
+        nonlocal replayed
+        if not replayed:
+            replayed = True
+            return pending
+        return await receive()
+
+    return replay
+
+
+def request_is_local(request: Request) -> bool:
+    """Set by NetworkAuthMiddleware; absent means remote."""
+    return request.scope.get("reader.peer_is_loopback") is True
+
+
+# ---------------------------------------------------------------------------
+# Parent-death watchdog. The Electron main process passes READER_PARENT_PID; if it
+# dies without killing us (crash, SIGKILL), a LAN-bound sidecar must not live on.
+# ---------------------------------------------------------------------------
+
+PARENT_POLL_SECONDS = 2.0
+PARENT_GONE_GRACE_SECONDS = 5.0
+
+
+def parent_alive(expected_pid: int, *, getppid=os.getppid, kill=os.kill) -> bool:
+    """False once we were reparented or the expected parent no longer exists."""
+    if getppid() != expected_pid:
+        return False
+    try:
+        kill(expected_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else (cannot happen for our parent, but be safe)
+    except OSError:
+        return False
+    return True
+
+
+def parse_parent_pid(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        pid = int(raw.strip())
+    except ValueError:
+        _auth_log.warning("ignoring invalid READER_PARENT_PID")
+        return None
+    return pid if pid > 1 else None
+
+
+def _exit_for_parent_death() -> None:
+    _auth_log.warning("parent process is gone; shutting down")
+    # Graceful first (uvicorn handles SIGTERM), then a hard exit if that stalls.
+    threading.Timer(PARENT_GONE_GRACE_SECONDS, lambda: os._exit(1)).start()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def watch_parent(
+    expected_pid: int,
+    *,
+    is_alive: Callable[[int], bool] = parent_alive,
+    on_gone: Callable[[], None] = _exit_for_parent_death,
+    interval: float = PARENT_POLL_SECONDS,
+    stop=None,
+) -> None:
+    """Poll until the parent is gone (then call on_gone once) or `stop` is set."""
+    stop = stop or threading.Event()
+    while not stop.is_set():
+        if not is_alive(expected_pid):
+            on_gone()
+            return
+        stop.wait(interval)
+
+
+def start_parent_watchdog(raw_pid: str | None, stop: threading.Event | None = None):
+    pid = parse_parent_pid(raw_pid)
+    if pid is None:
+        return None
+    thread = threading.Thread(
+        target=watch_parent, args=(pid,), kwargs={"stop": stop}, name="reader-parent-watchdog", daemon=True
+    )
+    thread.start()
+    return thread
 
 
 router = APIRouter()
@@ -201,23 +668,51 @@ def _encoded_bytes(audio, sr, fmt: str) -> tuple[bytes, str]:
     raise HTTPException(400, f"unknown format: {fmt!r}, choices: wav, opus")
 
 
+REMOTE_MODEL_ERROR = "model failed to load"
+_health_log = logging.getLogger("reader.health")
+
+
 @router.get("/health")
 def health(request: Request):
     engine = request.app.state.deps.engine
     # Skip the cache scan once actually loaded — no need to re-check on every poll.
     downloaded = engine.loaded or is_downloaded(engine.model_repo)
-    return {
+    auth: NetworkAuthConfig = request.app.state.auth
+    # Set by NetworkAuthMiddleware; absent means "treat as remote" (redacted).
+    local = request_is_local(request)
+    model_error = engine.model_error
+    if local:
+        model_size = _model_label(engine.model_repo)
+    else:
+        # A custom model's folder name and a load error's text can both carry local
+        # paths; remote callers get only a known size or "custom", and a fixed error.
+        model_size = REPO_TO_SIZE.get(engine.model_repo, "custom")
+        model_error = REMOTE_MODEL_ERROR if model_error else None
+    try:
+        download_progress = engine.download_progress()
+    except Exception:
+        # Best-effort cache scan (files can vanish mid-download); a failure here must
+        # not 500 /health, which the app reads as lost sidecar ownership.
+        _health_log.debug("download_progress failed", exc_info=True)
+        download_progress = None
+    body = {
         "status": "ok",
-        "model": engine.model_repo,
-        "model_size": _model_label(engine.model_repo),
+        "network_mode": auth.network_mode,
+        "model_size": model_size,
         "model_choices": list(MODEL_CHOICES.keys()),
         "model_loaded": engine.loaded,
         "model_downloaded": downloaded,
-        "model_error": engine.model_error,
-        "download_progress": engine.download_progress(),
+        "model_error": model_error,
+        "download_progress": download_progress,
         "stt_model": STT_MODEL,
         "stt_loaded": stt_engine.loaded,
     }
+    if local:
+        # The model may be a local filesystem path; the instance id proves sidecar
+        # ownership to the Electron main process. Neither is shown to remote callers.
+        body["model"] = engine.model_repo
+        body["instance_id"] = auth.instance_id
+    return body
 
 
 class ModelRequest(BaseModel):
@@ -288,13 +783,37 @@ class SpeakRequest(BaseModel):
     temperature: float | None = None
     # A frozen narration profile (e.g. "consistent-v1"). None keeps the legacy call.
     profile: str | None = None
-    format: str = "wav"  # "wav" or "opus" — opus for anything crossing the network
+    # Validated before any synthesis work; opus for anything crossing the network.
+    format: Literal["wav", "opus"] = "wav"
     # "background" is for M4A export: it waits until on-screen reading is idle.
     priority: Literal["interactive", "background"] = "interactive"
     # Export sends the model it started with, so one file never mixes two models.
     expected_model: str | None = None
     # Required (with expected_model) whenever `profile` is set.
     expected_voice_revision: str | None = None
+
+    @field_validator("voice_id")
+    @classmethod
+    def _voice_id_is_a_plain_name(cls, v: str) -> str:
+        if not is_valid_voice_id(v):
+            raise ValueError("voice_id must be a plain voice id")
+        return v
+
+
+# A voice id is one directory name under VOICES_DIR. commit_voice() makes
+# [a-z0-9-]+ ids; this also admits hand-made folders (A-Z, '_', '.') but never a
+# path separator, a leading dot ("." / ".." / hidden), NUL, or anything absolute.
+_VOICE_ID_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
+_voices_log = logging.getLogger("reader.voices")
+
+
+def is_valid_voice_id(voice_id: str) -> bool:
+    return _VOICE_ID_RE.fullmatch(voice_id) is not None and ".." not in voice_id
+
+
+def _require_voice_id(voice_id: str) -> None:
+    if not is_valid_voice_id(voice_id):
+        raise HTTPException(400, "invalid voice id")
 
 
 @dataclass(frozen=True)
@@ -397,6 +916,17 @@ def _identity_changed(e: IdentityMismatch) -> HTTPException:
 @router.post("/speak")
 async def speak(req: SpeakRequest, request: Request):
     deps = request.app.state.deps
+    local = request_is_local(request)
+    if not local:
+        # Identity pinning compares against the local model path / voice revision; a
+        # remote caller must not learn either from match/mismatch answers.
+        if req.profile is not None or req.expected_model is not None or req.expected_voice_revision is not None:
+            raise _error(400, "remote_identity_unsupported",
+                         "profile and expected_* fields are not available to remote clients")
+        if len(req.text) > REMOTE_MAX_TEXT_CHARS:
+            raise _error(413, "text_too_long", f"text is limited to {REMOTE_MAX_TEXT_CHARS} characters")
+        # Remote work never jumps ahead of on-screen reading.
+        req = req.model_copy(update={"priority": "background"})
     prepared = prepare_speak_request(req, deps, streaming=False)
 
     scheduler = deps.scheduler
@@ -421,8 +951,11 @@ async def speak(req: SpeakRequest, request: Request):
         raise _identity_changed(e)
     except KeyError as e:
         raise HTTPException(404, str(e))
-    content, media_type = _encoded_bytes(audio, sr, req.format)
-    headers = {IDENTITY_HEADER: encode_identity(identity)} if identity is not None else None
+    # WAV packing and the ffmpeg opus subprocess are blocking: keep them off the event
+    # loop so one (possibly remote) encode never stalls the local app's requests.
+    content, media_type = await run_in_threadpool(_encoded_bytes, audio, sr, req.format)
+    # The identity names the model repository (a full path for a custom model): local only.
+    headers = {IDENTITY_HEADER: encode_identity(identity)} if identity is not None and local else None
     return Response(content=content, media_type=media_type, headers=headers)
 
 
@@ -431,7 +964,14 @@ def list_voices(request: Request):
     engine = request.app.state.deps.engine
     # Plain def: FastAPI runs it in a worker thread, so waiting on the engine
     # lock (held for a whole streamed section) doesn't block the event loop.
-    return {"voices": [v.to_public() for v in engine.list_voices()]}
+    voices = []
+    for v in engine.list_voices():
+        # /speak and the voice routes reject such ids, so never offer them in the UI.
+        if not isinstance(v.id, str) or not is_valid_voice_id(v.id):
+            _voices_log.debug("skipping voice with an unusable id %r", v.id)
+            continue
+        voices.append(v.to_public())
+    return {"voices": voices}
 
 
 PREVIEW_TEXT = "Hello! This is a preview of your new custom voice. How does it sound?"
@@ -487,6 +1027,7 @@ class RenameVoiceRequest(BaseModel):
 
 @router.patch("/voices/{voice_id}")
 async def rename_voice(voice_id: str, req: RenameVoiceRequest, request: Request):
+    _require_voice_id(voice_id)
     deps = request.app.state.deps
     name = req.name.strip()
     if not name:
@@ -501,6 +1042,7 @@ async def rename_voice(voice_id: str, req: RenameVoiceRequest, request: Request)
 
 @router.delete("/voices/{voice_id}")
 async def delete_voice(voice_id: str, request: Request):
+    _require_voice_id(voice_id)
     deps = request.app.state.deps
     deleted = await asyncio.get_event_loop().run_in_executor(
         deps.speak_executor, deps.engine.delete_voice, voice_id
@@ -540,8 +1082,15 @@ def create_app(
     encoder_factory: Callable[[int], OpusWebmEncoder],
     speak_executor: concurrent.futures.Executor,
     capability: StreamingCapability | None = None,
+    auth: NetworkAuthConfig | None = None,
+    parent_pid: str | None = None,
 ) -> FastAPI:
+    """`auth` defaults to a loopback-only config with no LAN token and no local client
+    secret (remote peers always rejected); the module-level app reads the environment.
+    `parent_pid` (raw READER_PARENT_PID) enables the parent-death watchdog in lifespan."""
+    auth = NetworkAuthConfig() if auth is None else auth
     app = FastAPI(title="Reader TTS sidecar", lifespan=lifespan)
+    app.state.parent_pid = parent_pid
     app.state.deps = AppDeps(
         engine=engine,
         scheduler=scheduler,
@@ -549,28 +1098,40 @@ def create_app(
         speak_executor=speak_executor,
         capability=capability,
     )
+    app.state.auth = auth
     # The Electron renderer runs on a different origin than this sidecar
     # (http://localhost:5173 in dev, file:// in prod), so browser fetches are
-    # cross-origin. Without CORS headers the renderer gets "Failed to fetch".
-    # CORS is a browser-side check only — it does nothing against non-browser
-    # LAN clients (e.g. a remote worker calling /speak directly), so it's not
-    # what gates network exposure here; READER_API_KEY above is.
+    # cross-origin and need CORS headers to be readable. CORS only controls
+    # readability in a browser; NetworkAuthMiddleware is what authorizes requests,
+    # so allow_origins is just the exact READER_TRUSTED_ORIGINS list.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=list(auth.trusted_origins),
         allow_methods=["*"],
         allow_headers=["*"],
         # Without this the renderer can't read the identity header cross-origin.
         expose_headers=[IDENTITY_HEADER],
     )
-    app.middleware("http")(_require_api_key)
+    # Added last so it is outermost: nothing (CORS, redirect_slashes, routes) runs
+    # for a request this rejects.
+    app.add_middleware(NetworkAuthMiddleware, config=auth)
     app.include_router(router)
     return app
 
+
+_auth_config = auth_config_from_env()
+_auth_log.info(
+    "network mode %s; LAN token configured: %s; local client secret configured: %s",
+    _auth_config.network_mode,
+    _auth_config.lan_token_configured,
+    _auth_config.local_client_secret is not None,
+)
 
 app = create_app(
     engine=engine,
     scheduler=_speak_scheduler,
     encoder_factory=OpusWebmEncoder,
     speak_executor=_speak_executor,
+    auth=_auth_config,
+    parent_pid=os.environ.get("READER_PARENT_PID"),
 )

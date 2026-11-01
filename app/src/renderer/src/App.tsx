@@ -16,6 +16,7 @@ import { VoiceStudio } from './components/VoiceStudio'
 import { Transport } from './components/Transport'
 import { ExportTray } from './components/ExportTray'
 import { Library } from './components/Library'
+import { NetworkSettings } from './components/NetworkSettings'
 import {
   MAX_STORED_TEXT,
   loadRecents,
@@ -25,7 +26,7 @@ import {
   type RecentDoc
 } from './lib/recents'
 
-type View = 'reader' | 'voices'
+type View = 'reader' | 'voices' | 'settings'
 
 interface ActiveDocument {
   sourceId: string
@@ -257,6 +258,15 @@ export default function App(): React.JSX.Element {
     updateRecents((docs) => withRecent(docs, { ...doc, openedAt: Date.now() }))
   }
 
+  // Removing the open document also closes it; the player stops when its doc goes away.
+  const removeRecent = (doc: RecentDoc): void => {
+    updateRecents((docs) => docs.filter((d) => d.id !== doc.id))
+    if (doc.id === active?.sourceId) {
+      setActive(null)
+      setDocName(null)
+    }
+  }
+
   const toggleLibrary = (): void => {
     setLibraryCollapsed((cur) => {
       try {
@@ -353,6 +363,12 @@ export default function App(): React.JSX.Element {
           <button className={view === 'voices' ? 'active' : ''} onClick={() => setView('voices')}>
             Voices
           </button>
+          <button
+            className={view === 'settings' ? 'active' : ''}
+            onClick={() => setView('settings')}
+          >
+            Settings
+          </button>
         </nav>
         <div className="voice-select">
           <select
@@ -432,7 +448,13 @@ export default function App(): React.JSX.Element {
 
       <ExportTray narration={narration} />
 
-      {view === 'voices' ? (
+      {view === 'settings' ? (
+        <NetworkSettings
+          voices={voices}
+          narrationActive={narration.active}
+          onBeforeChange={player.stop}
+        />
+      ) : view === 'voices' ? (
         <VoiceStudio voices={voices} onChanged={refreshVoices} serverReady={serverReady} />
       ) : (
         <div className="reader-layout">
@@ -445,7 +467,7 @@ export default function App(): React.JSX.Element {
             onNew={() => setComposing(true)}
             onOpenFile={openFile}
             onSelect={openRecent}
-            onRemove={(doc) => updateRecents((docs) => docs.filter((d) => d.id !== doc.id))}
+            onRemove={removeRecent}
           />
           {composing || sections.length === 0 ? (
             <main className="input-view">
@@ -455,10 +477,11 @@ export default function App(): React.JSX.Element {
                 onChange={(e) => setDraft(e.target.value)}
               />
               <div className="input-actions">
-                <button className="primary" onClick={loadDraft} disabled={!draft.trim()}>
-                  Read this
-                </button>
-                <button onClick={openFile}>Open .md / .txt…</button>
+                {draft.trim() && (
+                  <button className="primary" onClick={loadDraft}>
+                    Read this
+                  </button>
+                )}
                 {sections.length > 0 && (
                   <button className="link back" onClick={() => setComposing(false)}>
                     Back to {docName}

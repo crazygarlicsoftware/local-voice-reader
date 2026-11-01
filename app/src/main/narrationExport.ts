@@ -8,7 +8,8 @@ interface ExportOptions {
   sidecarUrl: string
   signal: AbortSignal
   onProgress: (progress: NarrationExportProgress) => void
-  apiKey?: string
+  /** The per-launch X-Reader-Local-Client secret; marks this as Reader's own client. */
+  localClientSecret?: string
   ffmpegPath?: string
 }
 
@@ -136,11 +137,17 @@ export async function exportNarration(
     options.onProgress({ completed: 0, total, phase: 'generating' })
     for (const [index, section] of request.sections.entries()) {
       options.signal.throwIfAborted()
+      // Main-process Node fetch sends no Origin or Sec-Fetch-Site, so the loopback
+      // sidecar would accept it as a CLI client anyway; the local client secret makes
+      // it an authenticated local client regardless (and keeps working if tokenless
+      // loopback access is ever removed). The LAN token is never sent.
       const response = await fetch(`${options.sidecarUrl}/speak`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(options.apiKey ? { 'X-API-Key': options.apiKey } : {})
+          ...(options.localClientSecret
+            ? { 'X-Reader-Local-Client': options.localClientSecret }
+            : {})
         },
         body: JSON.stringify({
           text: section.synthesisText,
