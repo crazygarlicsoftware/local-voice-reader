@@ -18,6 +18,7 @@ import icon from '../../resources/icon.png?asset'
 import { exportNarration, validateNarrationRequest } from './narrationExport'
 import { NarrationQueue } from './narrationQueue'
 import { createLanSettingsStore, LAN_SETTINGS_FILE } from './lanSettings'
+import { expectNoArgs, expectOneBoolean } from './lanIpc'
 import { SidecarManager, type ProbeResult } from './sidecarManager'
 import {
   assertTrustedSender as assertSenderTrusted,
@@ -160,25 +161,26 @@ function requireSidecar(): SidecarManager {
 function registerLanAccessHandlers(): void {
   ipcMain.handle('lan:status', (event, ...args: unknown[]): LanAccessStatus => {
     assertTrustedSender(event)
-    if (args.length !== 0) throw new TypeError('lan:status takes no arguments')
+    expectNoArgs('lan:status', args)
     return requireSidecar().getStatus()
   })
   ipcMain.handle('lan:setEnabled', (event, ...args: unknown[]): Promise<LanAccessStatus> => {
     assertTrustedSender(event)
-    if (args.length !== 1 || typeof args[0] !== 'boolean') {
-      throw new TypeError('lan:setEnabled takes one boolean')
-    }
-    return requireSidecar().setEnabled(args[0])
+    return requireSidecar().setEnabled(expectOneBoolean('lan:setEnabled', args))
+  })
+  ipcMain.handle('lan:setRequireToken', (event, ...args: unknown[]): Promise<LanAccessStatus> => {
+    assertTrustedSender(event)
+    return requireSidecar().setRequireToken(expectOneBoolean('lan:setRequireToken', args))
   })
   ipcMain.handle('lan:regenerateToken', (event, ...args: unknown[]): Promise<LanAccessStatus> => {
     assertTrustedSender(event)
-    if (args.length !== 0) throw new TypeError('lan:regenerateToken takes no arguments')
+    expectNoArgs('lan:regenerateToken', args)
     return requireSidecar().regenerateToken()
   })
   // The token goes straight from main to the clipboard; only success crosses IPC.
   ipcMain.handle('lan:copyToken', (event, ...args: unknown[]): LanCopyResult => {
     assertTrustedSender(event)
-    if (args.length !== 0) throw new TypeError('lan:copyToken takes no arguments')
+    expectNoArgs('lan:copyToken', args)
     return requireSidecar().copyToken()
   })
 }

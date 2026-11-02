@@ -9,9 +9,14 @@ import test from 'node:test'
 import { fakeSafeStorage } from './helpers/fakeSafeStorage.mjs'
 import { loadTs } from './helpers/loadTs.mjs'
 
-const { SidecarManager, buildSidecarArgs, buildChildEnv, environmentNetworkConfig } = await loadTs(
-  'src/main/sidecarManager.ts'
-)
+const {
+  SidecarManager,
+  MANAGED_ENV_KEYS,
+  buildSidecarArgs,
+  buildChildEnv,
+  environmentNetworkConfig
+} = await loadTs('src/main/sidecarManager.ts')
+const { expectNoArgs, expectOneBoolean } = await loadTs('src/main/lanIpc.ts')
 const { createLanSettingsStore, isValidLanToken } = await loadTs('src/main/lanSettings.ts')
 const {
   assertTrustedSender,
@@ -54,7 +59,7 @@ function world({ external = false } = {}) {
         status: 200,
         body: { status: 'ok', network_mode: l.mode ?? 'loopback', instance_id: l.instanceId }
       }
-    const body = { status: 'ok', network_mode: l.mode }
+    const body = { status: 'ok', network_mode: l.mode, auth_required: l.authRequired }
     if (secret === l.secret) body.instance_id = l.instanceId
     return { status: 200, body }
   }
@@ -89,6 +94,8 @@ function world({ external = false } = {}) {
       w.listener = {
         child,
         mode: plan === 'wrongMode' ? 'loopback' : env.READER_NETWORK_MODE,
+        // Like server/main.py: unset means required; 'wrongAuth' misreports it.
+        authRequired: (env.READER_REQUIRE_API_KEY !== '0') !== (plan === 'wrongAuth'),
         instanceId: env.READER_INSTANCE_ID,
         secret: env.READER_LOCAL_CLIENT_SECRET
       }
@@ -201,6 +208,7 @@ test('first run starts loopback-only with a fresh instance id, local secret and 
 test('enable -> reload -> disable -> reload round-trips the real artifact and keeps the token', async (t) => {
   const f = await fixture(t)
   await f.manager.start()
+  await f.manager.setRequireToken(true)
   const enabled = await f.manager.setEnabled(true)
   assert.equal(enabled.effectiveMode, 'lan')
   assert.equal(enabled.desiredEnabled, true)
@@ -265,6 +273,7 @@ test('regenerate while enabled restarts with the new token; while disabled it on
   const f = await fixture(t)
   await f.manager.start()
   assert.match((await f.manager.regenerateToken()).error, /No access token/)
+  await f.manager.setRequireToken(true)
   await f.manager.setEnabled(true)
   const first = lastSpawn(f.w).env.READER_API_KEY
 
@@ -446,7 +455,7 @@ test('corrupt or unreadable settings start loopback with a named error', async (
     ['{oops', /malformed JSON/, false],
     ['{"version":9,"enabled":true,"encryptedTokenBase64":null}', /unsupported version/, false],
     [
-      `{"version":1,"enabled":true,"encryptedTokenBase64":"${Buffer.from('x').toString('base64')}"}`,
+      `{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":"${Buffer.from('x').toString('base64')}"}`,
       /could not be decrypted/,
       true
     ]
@@ -466,7 +475,7 @@ test('corrupt or unreadable settings start loopback with a named error', async (
 
 test('after corruption, disable writes a clean file and enable mints a fresh token', async (t) => {
   const f = await fixture(t)
-  const garbage = `{"version":1,"enabled":true,"encryptedTokenBase64":"${Buffer.from('x').toString('base64')}"}`
+  const garbage = `{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":"${Buffer.from('x').toString('base64')}"}`
   await writeFile(f.path, garbage)
   await f.manager.start()
   const disabled = await f.manager.setEnabled(false)
@@ -475,6 +484,7 @@ test('after corruption, disable writes a clean file and enable mints a fresh tok
   assert.deepEqual(await fileState(f.path), {
     version: 1,
     enabled: false,
+    requireToken: true,
     encryptedTokenBase64: null
   })
 
@@ -494,16 +504,29 @@ test('after corruption, disable writes a clean file and enable mints a fresh tok
   assert.equal((await fileState(g.path)).enabled, true)
 })
 
-test('unavailable secure storage refuses to enable and never shows LAN', async (t) => {
+test('unavailable secure storage refuses a token, and so a token-requiring LAN', async (t) => {
   const safeStorage = fakeSafeStorage({ available: false })
   const f = await fixture(t, { safeStorage })
   const status = await f.manager.start()
   assert.equal(status.encryptionAvailable, false)
-  const rejected = await f.manager.setEnabled(true)
-  assert.equal(rejected.effectiveMode, 'loopback')
-  assert.match(rejected.error, /Secure storage/)
+  const rejected = await f.manager.setRequireToken(true)
+  assert.equal(rejected.requireToken, false)
+  assert.match(rejected.error, /Secure storage.*Require token stays off/)
   assert.equal(f.w.spawns.length, 1)
   assert.equal(await exists(f.path), false)
+
+  // A file that already requires a token (unreadable without the keychain) can't enable LAN.
+  const g = await fixture(t, { safeStorage })
+  await writeFile(
+    g.path,
+    '{"version":1,"enabled":false,"requireToken":true,"encryptedTokenBase64":null}'
+  )
+  await g.manager.start()
+  const refused = await g.manager.setEnabled(true)
+  assert.equal(refused.effectiveMode, 'loopback')
+  assert.match(refused.error, /Secure storage.*LAN access stays off/)
+  assert.equal(g.w.spawns.length, 1)
+  assert.equal(g.store.saves, 0)
 })
 
 test('active narration export blocks every mutation without a state change', async (t) => {
@@ -538,12 +561,12 @@ test('environment precedence (R5) is deterministic and blocks UI mutation', asyn
   assert.deepEqual(environmentNetworkConfig({}), { kind: 'none' })
   assert.deepEqual(environmentNetworkConfig({ READER_API_KEY: key }), {
     kind: 'ok',
-    config: { mode: 'loopback', token: null }
+    config: { mode: 'loopback', token: null, requireToken: true }
   })
   assert.deepEqual(environmentNetworkConfig({ READER_HOST: '127.0.0.1' }).config.mode, 'loopback')
   assert.deepEqual(environmentNetworkConfig({ READER_HOST: '0.0.0.0', READER_API_KEY: key }), {
     kind: 'ok',
-    config: { mode: 'lan', token: key }
+    config: { mode: 'lan', token: key, requireToken: true }
   })
   for (const env of [
     { READER_HOST: '0.0.0.0' },
@@ -632,7 +655,7 @@ test('A1: uvicorn gets a keep-alive cap but no connection cap; the child gets RE
   }
   const env = buildChildEnv(
     { READER_PARENT_PID: '1', PATH: '/bin' },
-    { mode: 'loopback', token: null },
+    { mode: 'loopback', token: null, requireToken: true },
     { localSecret: 's', trustedOrigins: [], instanceId: 'i', port: 8865, parentPid: 4242 }
   )
   assert.equal(env.READER_PARENT_PID, '4242')
@@ -800,6 +823,7 @@ test('A3: a child that dies while the setting is being saved keeps its error', a
 test('A4: copyToken is refused while a network change is pending', async (t) => {
   const f = await fixture(t)
   await f.manager.start()
+  await f.manager.setRequireToken(true)
   await f.manager.setEnabled(true)
   const regenerating = f.manager.regenerateToken()
   const refused = f.manager.copyToken()
@@ -904,6 +928,42 @@ test('A8: LAN desired at startup but LAN spawn fails falls back to loopback with
   assert.equal(lastSpawn(again.w).env.READER_API_KEY, undefined)
   assert.equal((await fileState(again.path)).enabled, true, 'nothing rewritten')
 })
+
+for (const [initialRequireToken, nextRequireToken] of [
+  [false, true],
+  [true, false]
+]) {
+  test(`require token: changing ${initialRequireToken ? 'on' : 'off'} to ${nextRequireToken ? 'on' : 'off'} retries LAN from loopback fallback`, async (t) => {
+    const writer = await fixture(t)
+    await writer.manager.start()
+    if (initialRequireToken) await writer.manager.setRequireToken(true)
+    await writer.manager.setEnabled(true)
+    await writer.manager.shutdown()
+
+    const f = await fixture(t, { directory: writer.directory })
+    f.w.plans.push('exit')
+    const fallback = await f.manager.start()
+    assert.equal(fallback.desiredEnabled, true)
+    assert.equal(fallback.effectiveMode, 'loopback')
+    assert.equal(fallback.requireToken, initialRequireToken)
+    assert.match(fallback.error, /LAN access could not start/)
+
+    const loopback = lastSpawn(f.w)
+    const status = await f.manager.setRequireToken(nextRequireToken)
+    assert.equal(loopback.exited, true, 'the fallback sidecar was stopped for the retry')
+    assert.equal(status.desiredEnabled, true)
+    assert.equal(status.effectiveMode, 'lan')
+    assert.equal(status.requireToken, nextRequireToken)
+    assert.equal(status.runningRequireToken, nextRequireToken)
+    assert.equal(status.error, null)
+    assert.equal((await fileState(f.path)).requireToken, nextRequireToken)
+    assert.equal(lastSpawn(f.w).env.READER_NETWORK_MODE, 'lan')
+    assert.equal(lastSpawn(f.w).env.READER_REQUIRE_API_KEY, nextRequireToken ? '1' : '0')
+    if (nextRequireToken) assert.ok(isValidLanToken(lastSpawn(f.w).env.READER_API_KEY))
+    else assert.equal(lastSpawn(f.w).env.READER_API_KEY, undefined)
+    assert.equal(f.w.live(), 1)
+  })
+}
 
 test('A8: quit during a transaction longer than shutdownWaitMs stops the starting child', async (t) => {
   const f = await fixture(t, { deps: { readyTimeoutMs: 60_000, shutdownWaitMs: 20 } })
@@ -1056,4 +1116,416 @@ test('A9: the main window may only navigate to the trusted renderer; only http(s
   ]) {
     assert.equal(isSafeExternalUrl(url), false, url)
   }
+})
+
+// ---- "Require token" (off by default) ------------------------------------------------
+
+const envOptions = {
+  localSecret: 's',
+  trustedOrigins: [],
+  instanceId: 'i',
+  port: 8865,
+  parentPid: 1
+}
+
+test('require token: child env passes READER_REQUIRE_API_KEY and the key only when required', () => {
+  assert.ok(MANAGED_ENV_KEYS.includes('READER_REQUIRE_API_KEY'))
+  const inherited = { READER_API_KEY: 'k'.repeat(40), READER_REQUIRE_API_KEY: '1', PATH: '/bin' }
+  const key = 'T'.repeat(43)
+  const open = buildChildEnv(
+    inherited,
+    { mode: 'lan', token: key, requireToken: false },
+    envOptions
+  )
+  assert.equal(open.READER_REQUIRE_API_KEY, '0')
+  assert.equal(open.READER_API_KEY, undefined, 'never passed with the token off, even if set')
+  assert.equal(open.READER_NETWORK_MODE, 'lan')
+  const guarded = buildChildEnv(
+    inherited,
+    { mode: 'lan', token: key, requireToken: true },
+    envOptions
+  )
+  assert.equal(guarded.READER_REQUIRE_API_KEY, '1')
+  assert.equal(guarded.READER_API_KEY, key)
+  const local = buildChildEnv(
+    inherited,
+    { mode: 'loopback', token: null, requireToken: true },
+    envOptions
+  )
+  assert.equal(local.READER_REQUIRE_API_KEY, '1')
+  assert.equal(local.READER_API_KEY, undefined)
+  assert.throws(
+    () => buildChildEnv({}, { mode: 'lan', token: null, requireToken: true }, envOptions),
+    /requires a token/
+  )
+})
+
+test('require token: off by default, so enabling LAN needs no token and no secure storage', async (t) => {
+  const safeStorage = fakeSafeStorage({ available: false })
+  const f = await fixture(t, { safeStorage })
+  const first = await f.manager.start()
+  assert.equal(first.requireToken, false)
+  const enabled = await f.manager.setEnabled(true)
+  assert.equal(enabled.effectiveMode, 'lan')
+  assert.equal(enabled.requireToken, false)
+  assert.equal(enabled.hasToken, false)
+  assert.equal(enabled.error, null)
+  const child = lastSpawn(f.w)
+  assert.equal(child.env.READER_REQUIRE_API_KEY, '0')
+  assert.equal(child.env.READER_API_KEY, undefined)
+  assert.deepEqual(await fileState(f.path), {
+    version: 1,
+    enabled: true,
+    requireToken: false,
+    encryptedTokenBase64: null
+  })
+  assert.match(f.manager.copyToken().error, /Require token is off/)
+
+  await f.manager.shutdown()
+  const again = await fixture(t, { directory: f.directory, safeStorage })
+  const reloaded = await again.manager.start()
+  assert.equal(reloaded.effectiveMode, 'lan')
+  assert.equal(reloaded.requireToken, false)
+  assert.equal(lastSpawn(again.w).env.READER_REQUIRE_API_KEY, '0')
+})
+
+test('require token: toggling while LAN runs restarts the sidecar, then persists', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const spawns = f.w.spawns.length
+
+  const on = await f.manager.setRequireToken(true)
+  assert.equal(on.effectiveMode, 'lan')
+  assert.equal(on.requireToken, true)
+  assert.equal(on.hasToken, true)
+  assert.equal(on.error, null)
+  assert.equal(f.w.spawns.length, spawns + 1)
+  const token = lastSpawn(f.w).env.READER_API_KEY
+  assert.ok(isValidLanToken(token), 'turning it on mints a token')
+  assert.equal(lastSpawn(f.w).env.READER_REQUIRE_API_KEY, '1')
+  const stored = await fileState(f.path)
+  assert.equal(stored.requireToken, true)
+  assert.equal(stored.enabled, true)
+  assert.ok(stored.encryptedTokenBase64)
+  assert.equal((await readFile(f.path, 'utf8')).includes(token), false)
+  assertNoSecrets(on, token)
+  assertNoSecrets(f.logs, token)
+  assert.deepEqual(f.manager.copyToken(), { copied: true })
+  assert.equal(f.w.clipboard, token)
+
+  const off = await f.manager.setRequireToken(false)
+  assert.equal(off.effectiveMode, 'lan')
+  assert.equal(off.requireToken, false)
+  assert.equal(off.hasToken, true, 'the token is kept for later')
+  assert.equal(lastSpawn(f.w).env.READER_REQUIRE_API_KEY, '0')
+  assert.equal(lastSpawn(f.w).env.READER_API_KEY, undefined)
+  assert.equal((await fileState(f.path)).requireToken, false)
+  assert.equal((await fileState(f.path)).encryptedTokenBase64, stored.encryptedTokenBase64)
+
+  await f.manager.setRequireToken(true)
+  assert.equal(lastSpawn(f.w).env.READER_API_KEY, token, 'turning it back on reuses the token')
+})
+
+test('require token: while LAN is off it only persists; repeats are no-ops', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  const unchanged = await f.manager.setRequireToken(false)
+  assert.equal(unchanged.error, null)
+  assert.equal(f.store.saves, 0)
+  const on = await f.manager.setRequireToken(true)
+  assert.equal(on.effectiveMode, 'loopback')
+  assert.equal(on.requireToken, true)
+  assert.equal(on.desiredEnabled, false)
+  assert.equal(f.w.spawns.length, 1, 'no restart while LAN is off')
+  assert.equal(f.store.saves, 1)
+  const stored = await fileState(f.path)
+  assert.equal(stored.enabled, false)
+  assert.equal(stored.requireToken, true)
+  await f.manager.setRequireToken(true)
+  assert.equal(f.store.saves, 1)
+  const enabled = await f.manager.setEnabled(true)
+  assert.equal(enabled.effectiveMode, 'lan')
+  assert.ok(isValidLanToken(lastSpawn(f.w).env.READER_API_KEY))
+})
+
+test('require token: a failed restart or save rolls back to the previous runtime', async (t) => {
+  for (const failure of ['exit', 'wrongAuth', 'save']) {
+    const f = await fixture(t)
+    await f.manager.start()
+    await f.manager.setEnabled(true)
+    const before = await readFile(f.path, 'utf8')
+    if (failure === 'save') f.store.failSave = true
+    else f.w.plans.push(failure)
+    const status = await f.manager.setRequireToken(true)
+    assert.equal(status.effectiveMode, 'lan', failure)
+    assert.equal(status.requireToken, false, failure)
+    assert.equal(status.hasToken, false, failure)
+    assert.match(status.error, /previous setting was restored/, failure)
+    if (failure === 'wrongAuth') assert.match(status.error, /wrong token requirement/)
+    if (failure === 'save') assert.match(status.error, /Could not save.*disk full/)
+    const restored = lastSpawn(f.w)
+    assert.equal(restored.env.READER_REQUIRE_API_KEY, '0', failure)
+    assert.equal(restored.env.READER_API_KEY, undefined, failure)
+    assert.equal(await readFile(f.path, 'utf8'), before, `${failure}: file untouched`)
+    assert.equal(f.w.live(), 1)
+  }
+})
+
+test('require token: a failed save while LAN is off reports and changes nothing', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  f.store.failSave = true
+  const status = await f.manager.setRequireToken(true)
+  assert.equal(status.requireToken, false)
+  assert.match(status.error, /Could not save the network setting: disk full/)
+  assert.equal(f.w.spawns.length, 1)
+})
+
+test('require token: rejected like other mutations (exports, environment, external)', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  f.w.narration = true
+  assert.match((await f.manager.setRequireToken(true)).error, /narration exports/)
+  assert.equal(f.store.saves, 0)
+
+  const key = 'k'.repeat(40)
+  const g = await fixture(t, { env: { READER_HOST: '0.0.0.0', READER_API_KEY: key } })
+  const managed = await g.manager.start()
+  assert.equal(managed.requireToken, true, 'the legacy environment path always requires its key')
+  assert.equal(lastSpawn(g.w).env.READER_REQUIRE_API_KEY, '1')
+  const refused = await g.manager.setRequireToken(false)
+  assert.match(refused.error, /managed by the READER_HOST/)
+  assert.equal(lastSpawn(g.w).env.READER_API_KEY, key)
+  assert.equal(g.store.saves, 0)
+
+  const h = await fixture(t, { external: true })
+  assert.equal((await h.manager.start()).effectiveMode, 'external')
+  assert.match((await h.manager.setRequireToken(true)).error, /Another process/)
+  assert.equal(h.w.spawns.length, 0)
+  assert.equal(h.store.saves, 0)
+
+  await assert.rejects(f.manager.setRequireToken('yes'), TypeError)
+  await assert.rejects(f.manager.setRequireToken(), TypeError)
+})
+
+test('require token: after a corrupt file, setting it writes a clean file with LAN off', async (t) => {
+  const f = await fixture(t)
+  await writeFile(
+    f.path,
+    '{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":null}'
+  )
+  const start = await f.manager.start()
+  assert.equal(start.effectiveMode, 'loopback')
+  assert.ok(start.error)
+  const status = await f.manager.setRequireToken(false)
+  assert.equal(status.effectiveMode, 'loopback')
+  assert.equal(status.error, null)
+  assert.deepEqual(await fileState(f.path), {
+    version: 1,
+    enabled: false,
+    requireToken: false,
+    encryptedTokenBase64: null
+  })
+})
+
+test('require token: a sidecar misreporting auth_required is never accepted as ours', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  f.w.plans.push('wrongAuth')
+  const status = await f.manager.setEnabled(true)
+  assert.equal(status.effectiveMode, 'loopback')
+  assert.match(status.error, /wrong token requirement/)
+  assert.equal(await exists(f.path), false)
+})
+
+/** Make the periodic ownership check fail once, then let our child answer again. */
+async function loseOwnershipBriefly(f) {
+  const ours = f.w.listener
+  f.w.listener = { external: true, instanceId: 'someone-else', mode: 'lan' }
+  await flush()
+  f.manager.refresh()
+  await flush()
+  f.w.listener = ours
+  return ours
+}
+
+test('require token: after a failed ownership check, turning it on still restarts the keyless sidecar', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const keyless = lastSpawn(f.w)
+  assert.equal(keyless.env.READER_REQUIRE_API_KEY, '0')
+  await loseOwnershipBriefly(f)
+  const lost = f.manager.getStatus()
+  assert.equal(lost.effectiveMode, 'unknown')
+  assert.equal(lost.runningRequireToken, false, 'the keyless child is still running')
+  await flush()
+
+  const on = await f.manager.setRequireToken(true)
+  assert.equal(keyless.exited, true, 'the stale keyless child was stopped')
+  const child = lastSpawn(f.w)
+  assert.notEqual(child, keyless)
+  assert.equal(child.env.READER_REQUIRE_API_KEY, '1')
+  assert.ok(isValidLanToken(child.env.READER_API_KEY))
+  assert.equal(on.effectiveMode, 'lan')
+  assert.equal(on.requireToken, true)
+  assert.equal(on.runningRequireToken, true)
+  assert.equal(on.error, null)
+  assert.equal((await fileState(f.path)).requireToken, true)
+  assert.equal(f.w.live(), 1)
+  assertNoSecrets(on, child.env.READER_API_KEY)
+})
+
+test('require token: if the port is really taken, turning it on leaves no keyless sidecar and saves nothing', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const keyless = lastSpawn(f.w)
+  const before = await readFile(f.path, 'utf8')
+  // An impostor keeps answering on loopback while our child still runs.
+  f.w.listener = { external: true, instanceId: 'someone-else', mode: 'lan' }
+  await flush()
+  f.manager.refresh()
+  await flush()
+  const status = await f.manager.setRequireToken(true)
+  assert.equal(keyless.exited, true)
+  assert.equal(f.w.live(), 0)
+  assert.equal(status.effectiveMode, 'external')
+  assert.equal(status.runningRequireToken, null)
+  assert.match(status.error, /Could not apply the network change/)
+  assert.equal(await readFile(f.path, 'utf8'), before, 'file untouched')
+})
+
+test('require token: after a failed ownership check, disabling LAN restarts in loopback', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const keyless = lastSpawn(f.w)
+  await loseOwnershipBriefly(f)
+  assert.equal(f.manager.getStatus().effectiveMode, 'unknown')
+  await flush()
+  const off = await f.manager.setEnabled(false)
+  assert.equal(keyless.exited, true)
+  assert.equal(lastSpawn(f.w).env.READER_NETWORK_MODE, 'loopback')
+  assert.equal(off.effectiveMode, 'loopback')
+  assert.equal(off.runningRequireToken, null)
+  assert.equal((await fileState(f.path)).enabled, false)
+})
+
+test('require token: the periodic check rejects our instance reporting the wrong auth_required', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const ours = f.w.listener
+  assert.equal(ours.authRequired, false)
+  ours.authRequired = true // same instance id and mode, wrong token requirement
+  await flush()
+  f.manager.refresh()
+  await flush()
+  const lost = f.manager.getStatus()
+  assert.equal(lost.effectiveMode, 'unknown')
+  assert.match(lost.error, /Another process is answering on port 8865/)
+  assert.equal(lost.runningRequireToken, false)
+  assert.deepEqual(ours.child.kills, [], 'never kills on a failed check')
+
+  ours.authRequired = false
+  await flush()
+  f.manager.refresh()
+  await flush()
+  const back = f.manager.getStatus()
+  assert.equal(back.effectiveMode, 'lan')
+  assert.equal(back.error, null)
+})
+
+test('require token: back-to-back on then off, the last one wins on disk and in the child', async (t) => {
+  const f = await fixture(t)
+  await f.manager.start()
+  await f.manager.setEnabled(true)
+  const [on, off] = await Promise.all([
+    f.manager.setRequireToken(true),
+    f.manager.setRequireToken(false)
+  ])
+  assert.equal(on.error, null)
+  assert.equal(off.error, null)
+  assert.equal(off.requireToken, false)
+  assert.equal(off.runningRequireToken, false)
+  assert.equal(f.manager.getStatus().requireToken, false)
+  assert.equal((await fileState(f.path)).requireToken, false)
+  const child = lastSpawn(f.w)
+  assert.equal(child.exited, false)
+  assert.equal(child.env.READER_REQUIRE_API_KEY, '0')
+  assert.equal(child.env.READER_API_KEY, undefined)
+  assert.equal(f.w.live(), 1)
+  assert.equal(f.w.maxLive, 1)
+})
+
+test('require token off: a ciphertext the keychain cannot read is kept through every save', async (t) => {
+  const writer = await fixture(t)
+  await writer.manager.start()
+  await writer.manager.setRequireToken(true)
+  const original = await fileState(writer.path)
+  assert.deepEqual(writer.manager.copyToken(), { copied: true })
+  const token = writer.w.clipboard
+  assert.ok(isValidLanToken(token))
+  await writer.manager.setRequireToken(false)
+  await writer.manager.shutdown()
+
+  // Next launch: the keychain is unavailable.
+  const safeStorage = fakeSafeStorage({ available: false })
+  const f = await fixture(t, { directory: writer.directory, safeStorage })
+  const started = await f.manager.start()
+  assert.equal(started.error, null)
+  assert.equal(started.hasToken, false)
+  await f.manager.setEnabled(true)
+  assert.equal((await fileState(f.path)).encryptedTokenBase64, original.encryptedTokenBase64)
+  assert.match((await f.manager.setRequireToken(true)).error, /Require token stays off/)
+  await f.manager.setEnabled(false)
+  assert.deepEqual(await fileState(f.path), {
+    version: 1,
+    enabled: false,
+    requireToken: false,
+    encryptedTokenBase64: original.encryptedTokenBase64
+  })
+  await f.manager.shutdown()
+
+  // Keychain back: turning it on reuses the original token.
+  const g = await fixture(t, { directory: writer.directory })
+  await g.manager.start()
+  await g.manager.setEnabled(true)
+  await g.manager.setRequireToken(true)
+  assert.equal(lastSpawn(g.w).env.READER_API_KEY, token)
+})
+
+test('require token: disabling after a "token required but missing" error stops the error on relaunch', async (t) => {
+  const f = await fixture(t)
+  await writeFile(
+    f.path,
+    '{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":null}'
+  )
+  assert.ok((await f.manager.start()).error)
+  const off = await f.manager.setEnabled(false)
+  assert.equal(off.error, null)
+  await f.manager.shutdown()
+  const again = await fixture(t, { directory: f.directory })
+  const relaunched = await again.manager.start()
+  assert.equal(relaunched.error, null)
+  assert.equal(relaunched.effectiveMode, 'loopback')
+  const on = await again.manager.setEnabled(true)
+  assert.equal(on.effectiveMode, 'lan')
+  assert.ok(isValidLanToken(lastSpawn(again.w).env.READER_API_KEY), 'enabling mints a token')
+})
+
+test('lan IPC argument validation: exact arity and exact boolean', () => {
+  assert.equal(expectOneBoolean('lan:setRequireToken', [true]), true)
+  assert.equal(expectOneBoolean('lan:setRequireToken', [false]), false)
+  for (const args of [[], [true, true], ['true'], [1], [0], [null], [undefined], [{}], [[true]]]) {
+    assert.throws(
+      () => expectOneBoolean('lan:setRequireToken', args),
+      /lan:setRequireToken takes one boolean/,
+      JSON.stringify(args)
+    )
+  }
+  assert.doesNotThrow(() => expectNoArgs('lan:copyToken', []))
+  assert.throws(() => expectNoArgs('lan:copyToken', [undefined]), /takes no arguments/)
 })

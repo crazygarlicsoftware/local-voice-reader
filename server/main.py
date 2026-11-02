@@ -191,8 +191,9 @@ async def lifespan(app: FastAPI):
 # Uvicorn owns socket binding, so this layer cannot know whether it is wildcard
 # bound; it decides per request from the direct ASGI peer (proxy headers must
 # stay disabled). Loopback peers are local clients; every other peer is remote
-# and may only reach the inference allowlist with the LAN token. Token and
-# secret values are never logged or returned.
+# and may only reach the inference allowlist with the LAN token (or, in LAN mode
+# with READER_REQUIRE_API_KEY=0, without one). Token and secret values are never
+# logged or returned.
 # ---------------------------------------------------------------------------
 
 _auth_log = logging.getLogger("reader.auth")
@@ -203,7 +204,9 @@ LOCAL_CLIENT_HEADER = "x-reader-local-client"
 API_KEY_HEADER = "x-api-key"
 # Exact (method, scope path) pairs a remote peer may call with the LAN token.
 # No prefixes, no normalization: "/speak/" and "/speak?x" handling is explicit.
-REMOTE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({("GET", "/health"), ("POST", "/speak")})
+REMOTE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {("GET", "/health"), ("GET", "/voices"), ("POST", "/speak")}
+)
 
 
 @dataclass(frozen=True)
@@ -214,6 +217,9 @@ class NetworkAuthConfig:
     # The LAN token. None (or anything shorter than MIN_SECRET_LENGTH) means no
     # token is configured, which rejects every remote request.
     api_key: str | None = None
+    # False only for LAN mode with "Require token" off: remote peers skip the key
+    # check (api_key is then ignored) and the route allowlist; every route is open.
+    require_api_key: bool = True
     # Per-launch secret the Electron main process injects into renderer requests.
     local_client_secret: str | None = None
     # CORS only (response readability for the renderer); never an authorization input.
@@ -234,6 +240,22 @@ class NetworkAuthConfig:
         return bool(self.api_key) and len(self.api_key) >= MIN_SECRET_LENGTH
 
     @property
+    def remote_access_enabled(self) -> bool:
+        """Whether any remote peer can be authorized at all."""
+        if self.require_api_key:
+            return self.lan_token_configured
+        return self.network_mode == "lan"
+
+    @property
+    def remote_auth_required(self) -> bool:
+        """Whether a remote peer needs X-API-Key: false only for LAN with the key check off.
+
+        Loopback mode rejects every remote peer, so it never offers keyless access even
+        with READER_REQUIRE_API_KEY=0.
+        """
+        return self.require_api_key or self.network_mode != "lan"
+
+    @property
     def loopback_authorities(self) -> frozenset[str]:
         return frozenset(f"{h}:{self.port}" for h in ("127.0.0.1", "localhost", "[::1]"))
 
@@ -249,14 +271,24 @@ def auth_config_from_env(env: dict[str, str] | None = None) -> NetworkAuthConfig
     mode = (env.get("READER_NETWORK_MODE") or "loopback").strip()
     if mode not in ("loopback", "lan"):
         raise ValueError("READER_NETWORK_MODE must be 'loopback' or 'lan'")
+    # Unset means "1" so standalone/legacy launches keep requiring the key; anything
+    # but an exact "1"/"0" refuses to start rather than guessing.
+    require_raw = env.get("READER_REQUIRE_API_KEY")
+    if require_raw is None:
+        require_raw = "1"
+    if require_raw not in ("1", "0"):
+        raise ValueError("READER_REQUIRE_API_KEY must be '1' or '0'")
+    require_api_key = require_raw == "1"
     api_key = env.get("READER_API_KEY") or None
+    if not require_api_key:
+        api_key = None  # never used for auth with the key check off, so never held
     if api_key is not None and len(api_key) < MIN_SECRET_LENGTH:
         if mode == "lan":
             raise ValueError(
                 f"READER_NETWORK_MODE=lan requires READER_API_KEY of at least {MIN_SECRET_LENGTH} characters"
             )
         api_key = None  # too weak to authorize anyone: remote requests are rejected
-    if mode == "lan" and api_key is None:
+    if mode == "lan" and require_api_key and api_key is None:
         raise ValueError("READER_NETWORK_MODE=lan requires READER_API_KEY")
     secret = env.get("READER_LOCAL_CLIENT_SECRET") or None
     if secret is not None and len(secret) < MIN_SECRET_LENGTH:
@@ -275,6 +307,7 @@ def auth_config_from_env(env: dict[str, str] | None = None) -> NetworkAuthConfig
     return NetworkAuthConfig(
         network_mode=mode,  # type: ignore[arg-type]
         api_key=api_key,
+        require_api_key=require_api_key,
         local_client_secret=secret,
         trusted_origins=origins,
         instance_id=env.get("READER_INSTANCE_ID") or None,
@@ -336,8 +369,10 @@ def authorize(scope, config: NetworkAuthConfig) -> AuthDecision:
         if origins or any(v != "none" for v in fetch_site):
             return AuthDecision(False, 403, "browser request without local client credential")
         return AuthDecision(True)
-    if not config.lan_token_configured:
+    if not config.remote_access_enabled:
         return AuthDecision(False, 403, "remote access is not enabled")
+    if not config.require_api_key:
+        return AuthDecision(True)  # "Require token" off: every route is open to LAN peers
     if not _secret_matches(scope, API_KEY_HEADER, config.api_key):
         return AuthDecision(False, 401, "missing or invalid X-API-Key")
     if (method, path) not in REMOTE_ALLOWLIST:
@@ -698,6 +733,9 @@ def health(request: Request):
     body = {
         "status": "ok",
         "network_mode": auth.network_mode,
+        # Whether remote callers need X-API-Key (true unless keyless LAN); a boolean
+        # only, never the key.
+        "auth_required": auth.remote_auth_required,
         "model_size": model_size,
         "model_choices": list(MODEL_CHOICES.keys()),
         "model_loaded": engine.loaded,
@@ -1121,8 +1159,9 @@ def create_app(
 
 _auth_config = auth_config_from_env()
 _auth_log.info(
-    "network mode %s; LAN token configured: %s; local client secret configured: %s",
+    "network mode %s; LAN token required: %s; LAN token configured: %s; local client secret configured: %s",
     _auth_config.network_mode,
+    _auth_config.require_api_key,
     _auth_config.lan_token_configured,
     _auth_config.local_client_secret is not None,
 )

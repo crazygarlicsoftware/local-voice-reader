@@ -57,9 +57,8 @@ from local network**:
   clipboard; **Regenerate token** replaces it, and existing clients stop
   working. Turning LAN access off keeps the token for next time.
 - Remote callers must send `X-API-Key: <token>` on every request, including
-  `/health`, and can only call `GET /health` and `POST /speak`. Every other
-  route returns 403 remotely. Settings lists the voice IDs that `/speak`
-  needs. See [CLIENT_API.md](CLIENT_API.md).
+  `/health`, and can only call `GET /health`, `GET /voices`, and `POST /speak`.
+  Every other route returns 403 remotely. See [CLIENT_API.md](CLIENT_API.md).
 - **Trusted networks only:** plain HTTP does not encrypt text, audio, or the
   token.
 - You can't change the setting while narration exports are running. Changing
@@ -73,7 +72,7 @@ toggle, which then shows the mode as environment-managed:
 `READER_HOST=0.0.0.0` requires `READER_API_KEY` of at least 32 characters
 (otherwise no sidecar starts), and `READER_HOST=127.0.0.1` or a key alone
 means loopback only. Remote callers have the same limited routes either way:
-the key no longer grants remote voice or model administration.
+the key grants read-only voice discovery, but no voice or model administration.
 
 ```bash
 READER_HOST=0.0.0.0 READER_API_KEY="$(openssl rand -base64 32)" npm run dev

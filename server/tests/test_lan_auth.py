@@ -456,9 +456,21 @@ def test_remote_speak_with_token_reaches_the_route(rig):
     assert rig.spies["synthesize_request"].calls == 1
 
 
+def test_remote_voices_with_token_reaches_the_read_only_route(rig):
+    resp = call(rig.app, "GET", "/voices", peer=REMOTE, headers={"X-API-Key": TOKEN})
+    assert resp.status_code == 200
+    assert [voice["id"] for voice in resp.json()["voices"]] == [rig.voice.id]
+    assert rig.spies["list_voices"].calls == 1
+
+
 @pytest.mark.parametrize("path", ["/health?verbose=1", "/health?x=/voices"])
 def test_remote_query_strings_do_not_change_allowlist(rig, path):
     assert call(rig.app, "GET", path, peer=REMOTE, headers={"X-API-Key": TOKEN}).status_code == 200
+
+
+def test_remote_voices_query_string_still_allowed(rig):
+    resp = call(rig.app, "GET", "/voices?/health", peer=REMOTE, headers={"X-API-Key": TOKEN})
+    assert resp.status_code == 200
 
 
 def test_remote_speak_query_string_still_allowed(rig):
@@ -471,7 +483,6 @@ NOT_REMOTE = [
     ("GET", "/model"),
     ("POST", "/model"),
     ("POST", "/model/download"),
-    ("GET", "/voices"),
     ("POST", "/voices"),
     ("PATCH", "/voices/{voice}"),
     ("DELETE", "/voices/{voice}"),
@@ -490,7 +501,6 @@ NOT_REMOTE = [
     ("HEAD", "/health"),
     ("OPTIONS", "/speak"),
     ("PUT", "/speak"),
-    ("GET", "/voices?/health"),
 ]
 
 
@@ -520,10 +530,10 @@ def test_spoofed_local_headers_do_not_make_a_remote_peer_local(rig):
     }
     assert call(rig.app, "GET", "/voices", peer=REMOTE, headers=spoof).status_code == 401
     resp = call(rig.app, "GET", "/voices", peer=REMOTE, headers={**spoof, "X-API-Key": TOKEN})
-    assert resp.status_code == 403
+    assert resp.status_code == 200
     health = call(rig.app, "GET", "/health", peer=REMOTE, headers={**spoof, "X-API-Key": TOKEN})
     assert health.status_code == 200 and "instance_id" not in health.json()
-    assert rig.spies["list_voices"].calls == 0
+    assert rig.spies["list_voices"].calls == 1
 
 
 @pytest.mark.parametrize("peer", [None, ("testclient", 50000), ("", 0), ("not-an-ip", 1), ()])
@@ -532,7 +542,7 @@ def test_missing_or_malformed_peer_fails_closed(make_rig, peer):
     assert call(no_token.app, "GET", "/health", peer=peer).status_code == 403
     rig = make_rig()
     assert call(rig.app, "GET", "/health", peer=peer).status_code == 401
-    assert call(rig.app, "GET", "/voices", peer=peer, headers={"X-API-Key": TOKEN}).status_code == 403
+    assert call(rig.app, "GET", "/voices", peer=peer, headers={"X-API-Key": TOKEN}).status_code == 200
     health = call(rig.app, "GET", "/health", peer=peer, headers={"X-API-Key": TOKEN})
     assert health.status_code == 200 and "model" not in health.json()
 
@@ -1504,3 +1514,161 @@ def test_remote_speak_counter_released_on_disconnect_mid_body():
     sent = asyncio.run(_drive(mw, _post(), receive))
     assert sent == [] and gate.entered == 0
     assert mw.limiter.speak_in_flight == 0 and mw.limiter.in_flight == 0 and mw.limiter.per_peer == {}
+
+
+# --- "Require token" off (READER_REQUIRE_API_KEY=0) --------------------------
+
+
+def _open_config(**overrides):
+    return _config(api_key=None, require_api_key=False, **overrides)
+
+
+@pytest.fixture()
+def open_rig(make_rig):
+    return make_rig(_open_config())
+
+
+def test_require_api_key_defaults_to_on():
+    assert main.NetworkAuthConfig().require_api_key is True
+    assert main.auth_config_from_env({}).require_api_key is True
+    cfg = main.auth_config_from_env({"READER_NETWORK_MODE": "lan", "READER_API_KEY": TOKEN})
+    assert cfg.require_api_key is True and cfg.remote_access_enabled
+    explicit = main.auth_config_from_env(
+        {"READER_NETWORK_MODE": "lan", "READER_API_KEY": TOKEN, "READER_REQUIRE_API_KEY": "1"})
+    assert explicit == cfg
+
+
+def test_require_off_lan_needs_no_key_and_ignores_a_provided_one():
+    cfg = main.auth_config_from_env({"READER_NETWORK_MODE": "lan", "READER_REQUIRE_API_KEY": "0"})
+    assert cfg.network_mode == "lan" and cfg.require_api_key is False
+    assert cfg.api_key is None and cfg.remote_access_enabled
+    for key in (TOKEN, "weak"):  # even a weak one: never used, so never an error
+        with_key = main.auth_config_from_env(
+            {"READER_NETWORK_MODE": "lan", "READER_REQUIRE_API_KEY": "0", "READER_API_KEY": key})
+        assert with_key == cfg
+
+
+def test_require_off_in_loopback_mode_still_rejects_remote(make_rig):
+    cfg = main.auth_config_from_env({"READER_REQUIRE_API_KEY": "0"})
+    assert cfg.network_mode == "loopback" and not cfg.remote_access_enabled
+    rig = make_rig(_config(network_mode="loopback", api_key=None, require_api_key=False))
+    for headers in (None, {"X-API-Key": TOKEN}):
+        assert call(rig.app, "GET", "/health", peer=REMOTE, headers=headers).status_code == 403
+    assert call(rig.app, "GET", "/health").status_code == 200
+
+
+def test_require_off_in_loopback_mode_reports_auth_required(make_rig):
+    # Keyless access only exists in LAN mode, so /health must not claim it elsewhere.
+    cfg = main.auth_config_from_env({"READER_REQUIRE_API_KEY": "0"})
+    assert cfg.remote_auth_required is True
+    rig = make_rig(_config(network_mode="loopback", api_key=None, require_api_key=False))
+    assert call(rig.app, "GET", "/health").json()["auth_required"] is True
+    assert _open_config().remote_auth_required is False
+
+
+@pytest.mark.parametrize("value", ["", "true", "false", "yes", "2", " 1", "0 ", "01", "on"])
+def test_bogus_require_api_key_value_refuses_to_start(value):
+    for env in ({"READER_REQUIRE_API_KEY": value},
+                {"READER_NETWORK_MODE": "lan", "READER_API_KEY": TOKEN, "READER_REQUIRE_API_KEY": value}):
+        with pytest.raises(ValueError, match="READER_REQUIRE_API_KEY") as exc:
+            main.auth_config_from_env(env)
+        assert TOKEN not in str(exc.value)
+
+
+def test_require_off_remote_health_without_key_is_200_and_redacted(open_rig):
+    for headers in (None, {"X-API-Key": "anything"}, {"X-API-Key": TOKEN}):
+        resp = call(open_rig.app, "GET", "/health", peer=REMOTE, base="http://192.168.1.5:8865",
+                    headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["network_mode"] == "lan" and body["auth_required"] is False
+        assert "model" not in body and "instance_id" not in body
+        assert PRIVATE not in resp.text and INSTANCE not in resp.text
+
+
+def test_auth_required_is_reported_without_the_key(rig):
+    local = call(rig.app, "GET", "/health").json()
+    remote = call(rig.app, "GET", "/health", peer=REMOTE, headers={"X-API-Key": TOKEN})
+    assert local["auth_required"] is True and remote.json()["auth_required"] is True
+    assert TOKEN not in remote.text
+
+
+def test_require_off_remote_speak_works_without_key(open_rig):
+    resp = call(open_rig.app, "POST", "/speak", peer=REMOTE, json=speak_body(open_rig))
+    assert resp.status_code == 200
+    assert open_rig.spies["synthesize_request"].calls == 1
+
+
+def test_require_off_remote_speak_is_still_validated(open_rig):
+    too_long = {"text": "a" * (main.REMOTE_MAX_TEXT_CHARS + 1), "voice_id": open_rig.voice.id}
+    assert call(open_rig.app, "POST", "/speak", peer=REMOTE, json=too_long).status_code == 413
+    ident = call(open_rig.app, "POST", "/speak", peer=REMOTE,
+                 json={**speak_body(open_rig), "expected_model": "/x"})
+    assert ident.status_code == 400
+    assert ident.json()["detail"]["code"] == "remote_identity_unsupported"
+    bad_voice = call(open_rig.app, "POST", "/speak", peer=REMOTE, json={"text": "hi", "voice_id": "../etc"})
+    assert 400 <= bad_voice.status_code < 500
+    big = b'{"text": "' + b"a" * (main.REMOTE_MAX_BODY_BYTES + 1) + b'", "voice_id": "x"}'
+    over = call(open_rig.app, "POST", "/speak", peer=REMOTE, content=big,
+                headers={"Content-Type": "application/json"})
+    assert over.status_code == 413
+    assert open_rig.spies["synthesize_request"].calls == 0
+
+
+@pytest.mark.parametrize("method, path", NOT_REMOTE)
+def test_require_off_every_route_is_authorized_for_remote(method, path):
+    # "Require token" off means fully open: the route allowlist does not apply.
+    scope = _raw_scope(REMOTE, method=method, path=path.format(voice="v"))
+    scope["headers"] = [(b"host", b"192.168.1.5:8865")]  # no key at all
+    assert main.authorize(scope, _open_config()) == main.AuthDecision(True)
+    assert main.authorize(scope, _config()).allow is False  # token on still restricts
+
+
+def test_require_off_remote_websocket_is_authorized():
+    scope = {**_raw_scope(REMOTE), "type": "websocket"}
+    assert main.authorize(scope, _open_config()).allow is True
+    with_key = {**_raw_scope(REMOTE), "type": "websocket"}
+    assert main.authorize(with_key, _config()).status == 403
+
+
+def test_require_off_remote_get_voices_is_allowed(open_rig):
+    resp = call(open_rig.app, "GET", "/voices", peer=REMOTE, base="http://192.168.1.5:8865")
+    assert resp.status_code == 200
+    assert call(open_rig.app, "GET", "/openapi.json", peer=REMOTE).status_code == 200
+
+
+def test_token_on_remote_get_voices_is_allowed(rig):
+    resp = call(rig.app, "GET", "/voices", peer=REMOTE, headers={"X-API-Key": TOKEN})
+    assert resp.status_code == 200
+
+
+def test_require_off_spoofed_local_headers_stay_remote(open_rig):
+    spoof = {"Host": "127.0.0.1:8865", "Origin": DEV_ORIGIN, "X-Forwarded-For": "127.0.0.1",
+             "X-Reader-Local-Client": SECRET}
+    assert call(open_rig.app, "GET", "/voices", peer=REMOTE, headers=spoof).status_code == 200
+    health = call(open_rig.app, "GET", "/health", peer=REMOTE, headers=spoof)
+    assert health.status_code == 200 and "instance_id" not in health.json()
+
+
+def test_require_off_loopback_behavior_is_unchanged(open_rig):
+    assert call(open_rig.app, "GET", "/voices").status_code == 200
+    assert call(open_rig.app, "GET", "/voices", headers={"Origin": DEV_ORIGIN}).status_code == 403
+    assert call(open_rig.app, "GET", "/voices", headers={"Host": "evil.example:8865"}).status_code == 403
+
+
+def test_require_off_remote_caps_still_apply():
+    async def scenario():
+        gate = GateApp()
+        gate.release = asyncio.Event()
+        mw = main.NetworkAuthMiddleware(gate, _open_config(remote_max_in_flight=3, remote_max_per_peer=1))
+        anon = _raw_scope(REMOTE)
+        anon["headers"] = [(b"host", b"192.168.1.5:8865")]
+        held = asyncio.create_task(_drive(mw, anon))
+        await _settle()
+        assert gate.entered == 1
+        assert (await _drive(mw, dict(anon)))[0]["status"] == 503
+        gate.release.set()
+        assert (await held)[0]["status"] == 200
+        assert mw.limiter.in_flight == 0 and mw.limiter.per_peer == {}
+
+    asyncio.run(scenario())

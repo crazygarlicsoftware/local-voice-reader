@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { LanAccessStatus } from '../../../shared/lanAccess'
 import type { Voice } from '../lib/tts'
+import { networkSettingsView, OPEN_LAN_WARNING } from '../lib/networkSettingsView'
 
 interface Props {
   voices: Voice[]
@@ -98,11 +99,8 @@ export function NetworkSettings({
     )
   }
 
-  const working = applying || status.busy
-  const locked =
-    working || narrationActive || status.environmentManaged || status.effectiveMode === 'external'
-  const toggleDisabled = locked || (!status.desiredEnabled && !status.encryptionAvailable)
-  const showWarning = status.desiredEnabled || status.effectiveMode === 'lan'
+  const view = networkSettingsView(status, { applying, narrationActive })
+  const { working, locked } = view
   const errorText = notice ?? status.error
 
   return (
@@ -113,7 +111,7 @@ export function NetworkSettings({
           <input
             type="checkbox"
             checked={status.desiredEnabled}
-            disabled={toggleDisabled}
+            disabled={view.lanToggleDisabled}
             onChange={(e) => {
               const enabled = e.target.checked
               void apply(() => window.api.setLanAccessEnabled(enabled))
@@ -121,6 +119,18 @@ export function NetworkSettings({
             aria-describedby="lan-effective"
           />
           <span>Allow access from local network</span>
+        </label>
+        <label className="settings-toggle settings-subtoggle">
+          <input
+            type="checkbox"
+            checked={status.requireToken}
+            disabled={view.requireTokenToggleDisabled}
+            onChange={(e) => {
+              const requireToken = e.target.checked
+              void apply(() => window.api.setLanAccessRequireToken(requireToken))
+            }}
+          />
+          <span>Require token</span>
         </label>
         <p
           id="lan-effective"
@@ -130,9 +140,21 @@ export function NetworkSettings({
           {effectiveLabel(status, applying)}
         </p>
 
-        {showWarning && (
+        {view.showOpenWarning && (
+          <p className="settings-warning" role="alert">
+            {OPEN_LAN_WARNING}
+          </p>
+        )}
+        {view.requireTokenMismatch && (
+          <p className="settings-warning" role="alert">
+            {view.requireTokenMismatch}
+          </p>
+        )}
+        {view.showTrustWarning && (
           <p className="settings-warning">
-            Trusted networks only. HTTP does not encrypt text, audio, or your access token.
+            {status.requireToken && status.runningRequireToken !== false
+              ? 'Trusted networks only. HTTP does not encrypt text, audio, or your access token.'
+              : 'Trusted networks only. HTTP does not encrypt text or audio.'}
           </p>
         )}
         {status.environmentManaged && (
@@ -143,7 +165,8 @@ export function NetworkSettings({
         )}
         {!status.encryptionAvailable && !status.environmentManaged && (
           <p className="hint">
-            Secure storage (the system keychain) is unavailable, so LAN access can’t be turned on.
+            Secure storage (the system keychain) is unavailable, so an access token can’t be created
+            or stored.
           </p>
         )}
         {narrationActive && (
@@ -176,11 +199,12 @@ export function NetworkSettings({
           </div>
         )}
 
-        {status.hasToken && (
+        {view.showTokenActions && (
           <div className="settings-token">
             <p className="hint">
               Remote clients send the access token as the <code>X-API-Key</code> header. Only{' '}
-              <code>GET /health</code> and <code>POST /speak</code> are available remotely.
+              <code>GET /health</code>, <code>GET /voices</code>, and <code>POST /speak</code> are
+              available remotely.
             </p>
             <div className="settings-actions">
               <button onClick={() => void copy()} disabled={working}>

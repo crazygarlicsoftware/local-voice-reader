@@ -1,6 +1,6 @@
 // Owns the FastAPI sidecar's lifecycle and the LAN-access state machine.
 //
-// Every mutation (startup, enable, disable, regenerate, retry) runs through one
+// Every mutation (startup, enable, disable, regenerate, require-token, retry) runs through one
 // promise queue, so rapid clicks can't start two sidecars or persist out of order.
 // A settings change is a transaction: restart the owned sidecar in the candidate
 // mode, prove the new process is ours and in that mode (instance id + network_mode
@@ -15,9 +15,20 @@ export type EffectiveMode = LanAccessStatus['effectiveMode']
 
 export interface RuntimeConfig {
   mode: NetworkMode
-  /** The LAN token (or legacy READER_API_KEY); only ever set in 'lan' mode. */
+  /** The LAN token (or legacy READER_API_KEY); only ever set in 'lan' mode with requireToken. */
   token: string | null
+  /**
+   * Whether remote peers must send the token (READER_REQUIRE_API_KEY). Always true in
+   * loopback mode (the server's safe default); false only for LAN with "Require token" off.
+   */
+  requireToken: boolean
 }
+
+export const LOOPBACK_CONFIG: RuntimeConfig = Object.freeze({
+  mode: 'loopback',
+  token: null,
+  requireToken: true
+})
 
 export interface ChildLike {
   kill(signal?: NodeJS.Signals): boolean
@@ -73,6 +84,7 @@ export const MIN_ENV_KEY_LENGTH = 32
 /** Variables the app always sets itself; inherited values are dropped first. */
 export const MANAGED_ENV_KEYS = [
   'READER_API_KEY',
+  'READER_REQUIRE_API_KEY',
   'READER_HOST',
   'READER_LOCAL_CLIENT_SECRET',
   'READER_TRUSTED_ORIGINS',
@@ -125,6 +137,12 @@ export function buildChildEnv(
   env.READER_PORT = String(options.port)
   // The sidecar exits on its own if this process dies without stopping it.
   env.READER_PARENT_PID = String(options.parentPid)
+  if (config.mode === 'lan' && !config.requireToken) {
+    // "Require token" off: remote peers skip the key check and the route allowlist (limits stay).
+    env.READER_REQUIRE_API_KEY = '0'
+    return env
+  }
+  env.READER_REQUIRE_API_KEY = '1'
   if (config.mode === 'lan') {
     if (!config.token) throw new Error('LAN mode requires a token')
     env.READER_API_KEY = config.token
@@ -140,8 +158,7 @@ export function environmentNetworkConfig(env: NodeJS.ProcessEnv): EnvNetworkConf
   const host = env.READER_HOST
   const key = env.READER_API_KEY
   if (!host && !key) return { kind: 'none' }
-  if (!host || host === '127.0.0.1')
-    return { kind: 'ok', config: { mode: 'loopback', token: null } }
+  if (!host || host === '127.0.0.1') return { kind: 'ok', config: LOOPBACK_CONFIG }
   if (host === '0.0.0.0') {
     if (!key || key.length < MIN_ENV_KEY_LENGTH) {
       return {
@@ -149,7 +166,7 @@ export function environmentNetworkConfig(env: NodeJS.ProcessEnv): EnvNetworkConf
         message: `READER_HOST=0.0.0.0 requires READER_API_KEY of at least ${MIN_ENV_KEY_LENGTH} characters, so Reader did not start its service.`
       }
     }
-    return { kind: 'ok', config: { mode: 'lan', token: key } }
+    return { kind: 'ok', config: { mode: 'lan', token: key, requireToken: true } }
   }
   return {
     kind: 'error',
@@ -171,12 +188,20 @@ interface OwnedChild {
 
 interface PersistedState {
   enabled: boolean
+  requireToken: boolean
   token: string | null
   encrypted: string | null
   loadError: string | null
 }
 
 class ExternalProcessError extends Error {}
+
+/** The /health fields that prove a sidecar is ours and configured as requested. */
+interface HealthIdentity {
+  network_mode?: unknown
+  instance_id?: unknown
+  auth_required?: unknown
+}
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
@@ -202,6 +227,7 @@ export class SidecarManager {
   private error: string | null = null
   private persisted: PersistedState = {
     enabled: false,
+    requireToken: false,
     token: null,
     encrypted: null,
     loadError: null
@@ -254,6 +280,13 @@ export class SidecarManager {
     return this.run(() => this.regenerate())
   }
 
+  /** "Require token": whether LAN clients must send X-API-Key. */
+  setRequireToken(requireToken: boolean): Promise<LanAccessStatus> {
+    if (typeof requireToken !== 'boolean')
+      return Promise.reject(new TypeError('requireToken must be boolean'))
+    return this.run(() => this.applyRequireToken(requireToken))
+  }
+
   /** The token goes straight to the clipboard; the caller only learns success. */
   copyToken(): LanCopyResult {
     // A queued enable/regenerate may be about to replace the token: never copy one
@@ -263,6 +296,9 @@ export class SidecarManager {
     }
     if (this.envConfig.kind !== 'none') {
       return { copied: false, error: 'The access key is managed by READER_API_KEY.' }
+    }
+    if (!this.persisted.requireToken) {
+      return { copied: false, error: 'Require token is off, so no access token is in use.' }
     }
     if (!this.persisted.token) return { copied: false, error: 'No access token exists yet.' }
     try {
@@ -326,12 +362,32 @@ export class SidecarManager {
           : env.kind === 'none' && this.persisted.enabled,
       effectiveMode: this.effective,
       environmentManaged: env.kind !== 'none',
+      // The legacy environment path always requires its key.
+      requireToken: env.kind === 'none' ? this.persisted.requireToken : true,
+      runningRequireToken: this.runningRequireToken(),
       urls: this.deps.networkUrls(),
       hasToken: env.kind === 'none' && this.persisted.token !== null,
       encryptionAvailable,
       busy: this.pending > 0,
       error: notice ?? this.error
     }
+  }
+
+  /**
+   * The config of the owned child that is actually running, whatever `effective` says.
+   * After a failed ownership check `effective` is 'unknown' but our child keeps
+   * running with this config, so every restart decision must be based on it.
+   */
+  private liveRuntime(): RuntimeConfig | null {
+    const owned = this.child
+    if (!owned || owned.hasExited || !this.runtime) return null
+    return this.runtime
+  }
+
+  /** Whether the running owned LAN sidecar requires the token; null if none runs in LAN mode. */
+  private runningRequireToken(): boolean | null {
+    const live = this.liveRuntime()
+    return live?.mode === 'lan' ? live.requireToken : null
   }
 
   // ---- operations (always run inside the queue) -------------------------------------
@@ -388,14 +444,15 @@ export class SidecarManager {
         const loaded = await this.deps.store.load()
         this.persisted = {
           enabled: loaded.enabled,
+          requireToken: loaded.requireToken,
           token: loaded.token,
           encrypted: loaded.encryptedTokenBase64,
           loadError: loaded.error?.message ?? null
         }
       }
       const p = this.persisted
-      const lanUsable = p.enabled && p.token !== null && p.loadError === null
-      target = lanUsable ? { mode: 'lan', token: p.token } : { mode: 'loopback', token: null }
+      const lanUsable = p.enabled && p.loadError === null && (!p.requireToken || p.token !== null)
+      target = lanUsable ? this.lanConfig(p.requireToken, p.token) : LOOPBACK_CONFIG
       if (p.loadError) note = `${p.loadError} LAN access is off; Reader is local-only.`
     }
     try {
@@ -409,7 +466,7 @@ export class SidecarManager {
       if (target.mode === 'lan' && env.kind === 'none') {
         // Never leave the reader without a service because LAN failed; LAN stays off.
         try {
-          await this.startOwned({ mode: 'loopback', token: null })
+          await this.startOwned(LOOPBACK_CONFIG)
           this.error = `LAN access could not start (${messageOf(error)}). Reader is local-only.`
           return
         } catch (fallbackError) {
@@ -439,21 +496,37 @@ export class SidecarManager {
     const rejection = this.mutationRejection()
     if (rejection) return rejection
     const p = this.persisted
-    if (p.enabled && p.loadError === null && this.effective === 'lan') return // no-op
-    const problem = this.deps.store.encryptionProblem()
-    if (problem) return `${problem.message} LAN access stays off.`
-    let token = p.token
-    let encrypted = p.encrypted
-    if (!token || !encrypted || p.loadError) {
+    const live = this.liveRuntime()
+    if (
+      p.enabled &&
+      p.loadError === null &&
+      this.effective === 'lan' &&
+      live?.mode === 'lan' &&
+      live.requireToken === p.requireToken
+    ) {
+      return // no-op
+    }
+    const requireToken = p.requireToken
+    let token = p.loadError ? null : p.token
+    let encrypted = p.loadError ? null : p.encrypted
+    if (requireToken && (!token || !encrypted)) {
+      // Only a token-requiring LAN needs secure storage; "Require token" off does not.
+      const problem = this.deps.store.encryptionProblem()
+      if (problem) return `${problem.message} LAN access stays off.`
       token = this.generateToken()
       encrypted = this.deps.store.encryptToken(token)
     }
     const nextToken = token
     const nextEncrypted = encrypted
-    await this.transact({ mode: 'lan', token: nextToken }, async () => {
-      await this.deps.store.save({ enabled: true, encryptedTokenBase64: nextEncrypted })
+    await this.transact(this.lanConfig(requireToken, nextToken), async () => {
+      await this.deps.store.save({
+        enabled: true,
+        requireToken,
+        encryptedTokenBase64: nextEncrypted
+      })
       this.persisted = {
         enabled: true,
+        requireToken,
         token: nextToken,
         encrypted: nextEncrypted,
         loadError: null
@@ -466,10 +539,21 @@ export class SidecarManager {
     if (rejection) return rejection
     const p = this.persisted
     if (!p.enabled && p.loadError === null && this.effective === 'loopback') return // no-op
-    // Keep the ciphertext only when it decrypted to a valid token.
+    // Keep the ciphertext the store kept: a valid token's, or (token off) one the
+    // keychain could not decrypt right now.
     const commit = async (): Promise<void> => {
-      await this.deps.store.save({ enabled: false, encryptedTokenBase64: p.encrypted })
-      this.persisted = { enabled: false, token: p.token, encrypted: p.encrypted, loadError: null }
+      await this.deps.store.save({
+        enabled: false,
+        requireToken: p.requireToken,
+        encryptedTokenBase64: p.encrypted
+      })
+      this.persisted = {
+        enabled: false,
+        requireToken: p.requireToken,
+        token: p.token,
+        encrypted: p.encrypted,
+        loadError: null
+      }
     }
     if (this.effective === 'loopback' && this.runtime?.mode === 'loopback') {
       try {
@@ -480,7 +564,7 @@ export class SidecarManager {
       }
       return
     }
-    await this.transact({ mode: 'loopback', token: null }, commit)
+    await this.transact(LOOPBACK_CONFIG, commit)
   }
 
   private async regenerate(): Promise<string | void> {
@@ -493,11 +577,21 @@ export class SidecarManager {
     const token = this.generateToken()
     const encrypted = this.deps.store.encryptToken(token)
     const commit = async (): Promise<void> => {
-      await this.deps.store.save({ enabled: p.enabled, encryptedTokenBase64: encrypted })
-      this.persisted = { enabled: p.enabled, token, encrypted, loadError: null }
+      await this.deps.store.save({
+        enabled: p.enabled,
+        requireToken: p.requireToken,
+        encryptedTokenBase64: encrypted
+      })
+      this.persisted = {
+        enabled: p.enabled,
+        requireToken: p.requireToken,
+        token,
+        encrypted,
+        loadError: null
+      }
     }
-    if (!p.enabled) {
-      // Disabled: nothing is running with the token, so only persist the new one.
+    if (!p.enabled || !p.requireToken) {
+      // Nothing is running with the token, so only persist the new one.
       try {
         await commit()
       } catch (error) {
@@ -505,7 +599,71 @@ export class SidecarManager {
       }
       return
     }
-    await this.transact({ mode: 'lan', token }, commit)
+    await this.transact(this.lanConfig(true, token), commit)
+  }
+
+  /**
+   * Turning "Require token" on mints a token if none exists. When LAN is desired, the
+   * sidecar is (re)started in LAN mode with the new setting before it is persisted.
+   * That includes loopback fallback after a failed LAN start; changing this toggle is
+   * an explicit retry instead of leaving Settings at "LAN on" while still local-only.
+   * A running LAN sidecar is restarted even if a failed ownership check currently
+   * leaves `effective` unknown. Any failed restart or save rolls back the runtime.
+   */
+  private async applyRequireToken(requireToken: boolean): Promise<string | void> {
+    const rejection = this.mutationRejection()
+    if (rejection) return rejection
+    const p = this.persisted
+    const live = this.liveRuntime()
+    const lanRunning = live?.mode === 'lan'
+    if (
+      p.requireToken === requireToken &&
+      p.loadError === null &&
+      (!lanRunning || live.requireToken === requireToken)
+    ) {
+      return // no-op
+    }
+    let token = p.loadError ? null : p.token
+    let encrypted = p.loadError ? null : p.encrypted
+    if (requireToken && (!token || !encrypted)) {
+      const problem = this.deps.store.encryptionProblem()
+      if (problem) return `${problem.message} Require token stays off.`
+      token = this.generateToken()
+      encrypted = this.deps.store.encryptToken(token)
+    }
+    // After a load error LAN is not running, so never persist it as wished-for here.
+    const enabled = p.loadError ? false : p.enabled
+    const nextToken = token
+    const nextEncrypted = encrypted
+    const commit = async (): Promise<void> => {
+      await this.deps.store.save({ enabled, requireToken, encryptedTokenBase64: nextEncrypted })
+      this.persisted = {
+        enabled,
+        requireToken,
+        token: nextToken,
+        encrypted: nextEncrypted,
+        loadError: null
+      }
+    }
+    if (!enabled) {
+      try {
+        await commit()
+      } catch (error) {
+        return `Could not save the network setting: ${messageOf(error)}`
+      }
+      // The corrupt file was just replaced, so its startup note no longer applies.
+      if (p.loadError && this.error?.startsWith(p.loadError)) this.error = null
+      return
+    }
+    // LAN is wanted but may currently be the loopback fallback from a failed start.
+    // In either case, prove the requested LAN runtime works before saving the toggle.
+    await this.transact(this.lanConfig(requireToken, nextToken), commit)
+  }
+
+  private lanConfig(requireToken: boolean, token: string | null): RuntimeConfig {
+    return requireToken
+      ? { mode: 'lan', token, requireToken: true }
+      : { mode: 'lan', token: null, requireToken: false }
   }
 
   // ---- transaction ----------------------------------------------------------------------
@@ -656,11 +814,12 @@ export class SidecarManager {
     }
     if (this.child !== owned || owned.hasExited || this.pending > 0 || this.shuttingDown) return
     if (result === null) return
-    const body = (result.body ?? {}) as { network_mode?: unknown; instance_id?: unknown }
+    const body = (result.body ?? {}) as HealthIdentity
     const ours =
       result.status === 200 &&
       body.instance_id === owned.instanceId &&
-      body.network_mode === owned.config.mode
+      body.network_mode === owned.config.mode &&
+      body.auth_required === owned.config.requireToken
     if (ours) {
       if (this.ownershipLost) {
         this.ownershipLost = false
@@ -675,7 +834,7 @@ export class SidecarManager {
     this.error = `Another process is answering on port ${this.deps.port} instead of Reader's service. Quit that process, then restart Reader.`
   }
 
-  /** Ready = our instance id and the requested network_mode, while the child lives. */
+  /** Ready = our instance id, network_mode and auth_required, while the child lives. */
   private async waitReady(owned: OwnedChild): Promise<void> {
     const deadline = this.now() + (this.deps.readyTimeoutMs ?? 30_000)
     for (;;) {
@@ -693,12 +852,15 @@ export class SidecarManager {
       // (no --limit-concurrency; the remote limiter exempts loopback), so a 503
       // — like any non-matching answer — means another process holds the port.
       if (result) {
-        const body = (result.body ?? {}) as { network_mode?: unknown; instance_id?: unknown }
+        const body = (result.body ?? {}) as HealthIdentity
         if (result.status !== 200 || body.instance_id !== owned.instanceId) {
           throw new Error(`another process answered on port ${this.deps.port}`)
         }
         if (body.network_mode !== owned.config.mode) {
           throw new Error(`the service reported mode ${String(body.network_mode)}`)
+        }
+        if (body.auth_required !== owned.config.requireToken) {
+          throw new Error('the service reported the wrong token requirement')
         }
         return
       }

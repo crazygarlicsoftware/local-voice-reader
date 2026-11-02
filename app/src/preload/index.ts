@@ -32,6 +32,8 @@ const api = {
   getLanAccessStatus: (): Promise<LanAccessStatus> => ipcRenderer.invoke('lan:status'),
   setLanAccessEnabled: (enabled: boolean): Promise<LanAccessStatus> =>
     ipcRenderer.invoke('lan:setEnabled', enabled),
+  setLanAccessRequireToken: (requireToken: boolean): Promise<LanAccessStatus> =>
+    ipcRenderer.invoke('lan:setRequireToken', requireToken),
   regenerateLanAccessToken: (): Promise<LanAccessStatus> =>
     ipcRenderer.invoke('lan:regenerateToken'),
   copyLanAccessToken: (): Promise<LanCopyResult> => ipcRenderer.invoke('lan:copyToken')

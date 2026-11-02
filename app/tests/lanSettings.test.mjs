@@ -53,6 +53,7 @@ test('first run reads as disabled with no token and no error', async (t) => {
   const f = await fixture(t)
   assert.deepEqual(await f.store.load(), {
     enabled: false,
+    requireToken: false,
     token: null,
     encryptedTokenBase64: null,
     error: null
@@ -63,11 +64,16 @@ test('the persisted artifact holds only ciphertext and reloads to the same token
   const f = await fixture(t)
   const token = generateLanToken()
   const encrypted = f.store.encryptToken(token)
-  await f.store.save({ enabled: true, encryptedTokenBase64: encrypted })
+  await f.store.save({ enabled: true, requireToken: true, encryptedTokenBase64: encrypted })
 
   const text = await readFile(f.path, 'utf8')
   assert.equal(text.includes(token), false, 'plaintext token on disk')
-  assert.deepEqual(JSON.parse(text), { version: 1, enabled: true, encryptedTokenBase64: encrypted })
+  assert.deepEqual(JSON.parse(text), {
+    version: 1,
+    enabled: true,
+    requireToken: true,
+    encryptedTokenBase64: encrypted
+  })
   if (process.platform !== 'win32') assert.equal((await stat(f.path)).mode & 0o777, 0o600)
   assert.deepEqual(await readdir(f.directory), ['lan-access.json'], 'temp file left behind')
 
@@ -80,6 +86,7 @@ test('the persisted artifact holds only ciphertext and reloads to the same token
   const loaded = await reloaded.load()
   assert.equal(loaded.error, null)
   assert.equal(loaded.enabled, true)
+  assert.equal(loaded.requireToken, true)
   assert.equal(loaded.token, token)
   assert.equal(loaded.encryptedTokenBase64, encrypted)
 })
@@ -88,7 +95,7 @@ test('disabled state keeps the ciphertext so re-enabling preserves the token', a
   const f = await fixture(t)
   const token = generateLanToken()
   const encrypted = f.store.encryptToken(token)
-  await f.store.save({ enabled: false, encryptedTokenBase64: encrypted })
+  await f.store.save({ enabled: false, requireToken: true, encryptedTokenBase64: encrypted })
   const loaded = await f.store.load()
   assert.equal(loaded.enabled, false)
   assert.equal(loaded.token, token)
@@ -111,20 +118,32 @@ const corrupt = [
     false
   ],
   [
+    'a non-boolean requireToken',
+    '{"version":1,"enabled":true,"requireToken":"yes","encryptedTokenBase64":null}',
+    'invalid-shape',
+    false
+  ],
+  [
+    'a null requireToken',
+    '{"version":1,"enabled":false,"requireToken":null,"encryptedTokenBase64":null}',
+    'invalid-shape',
+    false
+  ],
+  [
     'enabled without a token',
-    '{"version":1,"enabled":true,"encryptedTokenBase64":null}',
+    '{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":null}',
     'invalid-shape',
     true
   ],
   [
     'invalid base64',
-    '{"version":1,"enabled":true,"encryptedTokenBase64":"not base64!"}',
+    '{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":"not base64!"}',
     'invalid-base64',
     true
   ],
   [
     'undecryptable ciphertext',
-    `{"version":1,"enabled":true,"encryptedTokenBase64":"${Buffer.from('garbage').toString('base64')}"}`,
+    `{"version":1,"enabled":true,"requireToken":true,"encryptedTokenBase64":"${Buffer.from('garbage').toString('base64')}"}`,
     'decrypt-failed',
     true
   ]
@@ -147,7 +166,12 @@ test('ciphertext that decrypts to a weak token is rejected', async (t) => {
   const encrypted = f.safeStorage.encryptString('weak').toString('base64')
   await writeFile(
     f.path,
-    JSON.stringify({ version: 1, enabled: true, encryptedTokenBase64: encrypted })
+    JSON.stringify({
+      version: 1,
+      enabled: true,
+      requireToken: true,
+      encryptedTokenBase64: encrypted
+    })
   )
   const loaded = await f.store.load()
   assert.equal(loaded.error?.code, 'invalid-token')
@@ -157,7 +181,11 @@ test('ciphertext that decrypts to a weak token is rejected', async (t) => {
 test('unavailable secure storage blocks both decrypting and encrypting', async (t) => {
   const writer = await fixture(t)
   const token = generateLanToken()
-  await writer.store.save({ enabled: true, encryptedTokenBase64: writer.store.encryptToken(token) })
+  await writer.store.save({
+    enabled: true,
+    requireToken: true,
+    encryptedTokenBase64: writer.store.encryptToken(token)
+  })
 
   const safeStorage = fakeSafeStorage({ available: false })
   const store = createLanSettingsStore({ path: writer.path, safeStorage, platform: 'darwin' })
@@ -171,7 +199,11 @@ test('unavailable secure storage blocks both decrypting and encrypting', async (
 test("Linux's basic_text backend counts as insecure; other platforms ignore the backend", async (t) => {
   const writer = await fixture(t)
   const token = generateLanToken()
-  await writer.store.save({ enabled: true, encryptedTokenBase64: writer.store.encryptToken(token) })
+  await writer.store.save({
+    enabled: true,
+    requireToken: true,
+    encryptedTokenBase64: writer.store.encryptToken(token)
+  })
 
   const linux = createLanSettingsStore({
     path: writer.path,
@@ -192,7 +224,16 @@ test("Linux's basic_text backend counts as insecure; other platforms ignore the 
 
 test('refuses to serialize enabled without a token or encrypt a weak token', async (t) => {
   const f = await fixture(t)
-  assert.throws(() => serializeLanSettings({ enabled: true, encryptedTokenBase64: null }))
+  assert.throws(() =>
+    serializeLanSettings({ enabled: true, requireToken: true, encryptedTokenBase64: null })
+  )
+  // "Require token" off needs no token at all.
+  assert.deepEqual(
+    JSON.parse(
+      serializeLanSettings({ enabled: true, requireToken: false, encryptedTokenBase64: null })
+    ),
+    { version: 1, enabled: true, requireToken: false, encryptedTokenBase64: null }
+  )
   assert.throws(() => f.store.encryptToken('weak'))
 })
 
@@ -205,7 +246,10 @@ test('a failed rename removes the temp file and leaves the previous file intact'
   }
   const f = await fixture(t, { fs: failingFs })
   await writeFile(f.path, 'previous')
-  await assert.rejects(f.store.save({ enabled: false, encryptedTokenBase64: null }), /EXDEV/)
+  await assert.rejects(
+    f.store.save({ enabled: false, requireToken: false, encryptedTokenBase64: null }),
+    /EXDEV/
+  )
   assert.equal(await readFile(f.path, 'utf8'), 'previous')
   assert.deepEqual(await readdir(f.directory), ['lan-access.json'])
 })
@@ -229,4 +273,82 @@ test('atomic writes fsync before rename', async (t) => {
   await writeFileAtomic(f.path, 'data', tracingFs)
   assert.deepEqual(calls, [['open', 'wx', 0o600], ['write'], ['sync'], ['close'], ['rename']])
   assert.equal(await readFile(f.path, 'utf8'), 'data')
+})
+
+test('a file without requireToken loads with it off (the default), keeping its token', async (t) => {
+  const f = await fixture(t)
+  const token = generateLanToken()
+  const encrypted = f.store.encryptToken(token)
+  await writeFile(
+    f.path,
+    JSON.stringify({ version: 1, enabled: true, encryptedTokenBase64: encrypted })
+  )
+  assert.deepEqual(await f.store.load(), {
+    enabled: true,
+    requireToken: false,
+    token,
+    encryptedTokenBase64: encrypted,
+    error: null
+  })
+})
+
+test('with requireToken off, LAN needs no token and a bad stored token is not an error', async (t) => {
+  const garbage = Buffer.from('garbage').toString('base64')
+  // [stored, kept]: malformed ciphertext is dropped; well-formed ciphertext the
+  // keychain refused to decrypt is kept so a later save doesn't wipe it.
+  const cases = [
+    [null, null],
+    ['not base64!', null],
+    [garbage, garbage]
+  ]
+  for (const [stored, kept] of cases) {
+    const f = await fixture(t)
+    await writeFile(
+      f.path,
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        requireToken: false,
+        encryptedTokenBase64: stored
+      })
+    )
+    assert.deepEqual(await f.store.load(), {
+      enabled: true,
+      requireToken: false,
+      token: null,
+      encryptedTokenBase64: kept,
+      error: null
+    })
+  }
+  // Without secure storage the token is unreadable, but that does not block open LAN.
+  const writer = await fixture(t)
+  const encrypted = writer.store.encryptToken(generateLanToken())
+  await writer.store.save({ enabled: true, requireToken: false, encryptedTokenBase64: encrypted })
+  for (const safeStorage of [
+    fakeSafeStorage({ available: false }),
+    fakeSafeStorage({ backend: 'basic_text' })
+  ]) {
+    const locked = createLanSettingsStore({ path: writer.path, safeStorage, platform: 'linux' })
+    const loaded = await locked.load()
+    assert.equal(loaded.error, null)
+    assert.equal(loaded.enabled, true)
+    assert.equal(loaded.token, null)
+    assert.equal(loaded.encryptedTokenBase64, encrypted, 'the original ciphertext is kept')
+  }
+})
+
+test('requireToken on without a token is only an error while LAN is enabled', async (t) => {
+  // e.g. what disable() writes after that error: consistent, so no error on every launch.
+  const f = await fixture(t)
+  await writeFile(
+    f.path,
+    '{"version":1,"enabled":false,"requireToken":true,"encryptedTokenBase64":null}'
+  )
+  assert.deepEqual(await f.store.load(), {
+    enabled: false,
+    requireToken: true,
+    token: null,
+    encryptedTokenBase64: null,
+    error: null
+  })
 })

@@ -627,6 +627,9 @@ button.recording {
   accent-color: var(--accent);
   cursor: pointer;
 }
+.settings-toggle.settings-subtoggle {
+  margin-left: 26px;
+}
 .settings-toggle input:disabled,
 .settings-toggle input:disabled + span {
   cursor: default;
